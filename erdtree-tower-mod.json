@@ -2,7 +2,7 @@
   "id": "community.combat_damage",
   "name": "弱点侦测 & 伤害统计（Demo）",
   "description": "【Demo｜爬塔 2.6.0+ / 法环 2.6.x~2.7.2.0】纯客户端实时 HUD：锁定自动识别 Boss 弱点、高抗与异常免疫，支持单人/无缝联机分人伤害、DPS 与占比排行。",
-  "author": "tyh050828",
+  "author": "蓝波大人",
   "version": "1.3.3",
   "scope": "client",
   "api_version": 1,
