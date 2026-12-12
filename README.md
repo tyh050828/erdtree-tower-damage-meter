@@ -1,6 +1,7 @@
 # 弱点侦测 & 伤害统计（Demo） / Weakness & DPS Meter (Demo)
 
-> **当前为 Demo 测试版**：单人实时伤害/DPS 浮窗与锁敌弱点侦测已实测可用；无缝联机多人分人统计处于 Demo 阶段，欢迎反馈测试结果。
+> **当前为 Demo 测试版**：单人实时伤害/DPS 浮窗与锁敌弱点侦测已实测可用；无缝联机多人分人统计处于 Demo 阶段，欢迎反馈测试结果。  
+> **适配版本**：黄金树爬塔 `2.6.0+`（Plugin SDK v1）｜艾尔登法环本体 `2.6.x / 2.7.0 / 2.7.1 / 2.7.2.0`。
 
 基于 tamikip 的黄金树爬塔（Erdtree Tower）：https://github.com/tamikip/erdtree-tower
 
