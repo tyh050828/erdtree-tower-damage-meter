@@ -63,17 +63,30 @@ pub(crate) struct PlayerHudRow {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StatusGaugeHud {
+    pub label: String,
+    pub kind: u8, // 0=出血, 1=冻伤, 2=腐败, 3=中毒, 4=催眠, 5=发狂, 6=咒死
+    pub buildup: i32,
+    pub max: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TargetHudInfo {
     pub name: String,
     pub is_locked: bool,
     pub hp: i32,
     pub max_hp: i32,
+    pub poise_cur_tenths: u32,
+    pub poise_max_tenths: u32,
+    pub poise_recover_tenths: u16,
+    pub poise_broken: bool,
     pub weak_tags: Vec<(String, u8)>,
     pub weak_is_true_vuln: bool,
     pub balanced_text: Option<String>,
     pub resist_tags: Vec<String>,
     pub status_vuln: Vec<(String, u8)>,
     pub status_immune: Vec<String>,
+    pub status_gauges: Vec<StatusGaugeHud>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -143,11 +156,13 @@ fn element_color(kind: u8) -> (u8, u8, u8) {
 
 fn status_color(kind: u8) -> (u8, u8, u8) {
     match kind {
-        0 => (226, 108, 108), // 出血
-        1 => (134, 206, 236), // 冻伤
-        2 => (220, 116, 116), // 腐败
-        3 => (142, 206, 126), // 中毒
-        4 => (178, 152, 226), // 催眠
+        0 => (226, 92, 92),  // 出血
+        1 => (124, 206, 240), // 冻伤
+        2 => (214, 114, 142), // 腐败
+        3 => (136, 208, 118), // 中毒
+        4 => (182, 148, 232), // 催眠
+        5 => (242, 178, 72),  // 发狂
+        6 => (174, 162, 134), // 咒死
         _ => (216, 206, 186),
     }
 }
@@ -384,6 +399,8 @@ impl Renderer {
         let fmt_pill = self.make_format(12.0 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?;
         let fmt_party_name = self.make_format(12.5 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true)?;
         let fmt_party_stat = self.make_format(12.5 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false)?;
+        let fmt_gauge_lbl = self.make_format(11.5 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true)?;
+        let fmt_gauge_val = self.make_format(11.5 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false)?;
 
         // Measure dynamic content height first
         let mut cursor_y = pad_y;
@@ -465,9 +482,15 @@ impl Renderer {
         let mut divider_y = 0.0;
         let mut t_header_y = 0.0;
         let mut hp_bar_y = 0.0;
+        let mut poise_row_y = 0.0;
+        let mut poise_bar_y = 0.0;
         let mut weak_row_y = 0.0;
         let mut resist_row_y = 0.0;
         let mut status_row_y = 0.0;
+        let mut gauge_grid_y = 0.0;
+        let gauge_row_h = 22.0 * s;
+        let gauge_row_gap = 5.0 * s;
+        let gauge_cell_w = (inner_w - col_gap) / 2.0;
 
         let mut weak_pills = Vec::new();
         let mut weak_row_h = 0.0;
@@ -485,6 +508,13 @@ impl Renderer {
 
             hp_bar_y = cursor_y;
             cursor_y += 4.5 * s + 8.0 * s;
+
+            if t.poise_max_tenths > 0 {
+                poise_row_y = cursor_y;
+                cursor_y += 14.0 * s + 2.5 * s;
+                poise_bar_y = cursor_y;
+                cursor_y += 3.5 * s + 7.0 * s;
+            }
 
             let weak_inputs: Vec<(String, (u8, u8, u8))> = if let Some(bal) = &t.balanced_text {
                 vec![(bal.clone(), (216, 204, 178))]
@@ -529,6 +559,17 @@ impl Renderer {
                     status_items.push((imm, (140, 132, 122), false));
                 }
                 cursor_y += 18.0 * s;
+            }
+
+            if !t.status_gauges.is_empty() {
+                if !status_items.is_empty() {
+                    cursor_y += 4.0 * s;
+                }
+                gauge_grid_y = cursor_y;
+                let gauge_rows = t.status_gauges.len().div_ceil(2);
+                cursor_y += gauge_rows as f32 * gauge_row_h
+                    + (gauge_rows.saturating_sub(1) as f32) * gauge_row_gap
+                    + 2.0 * s;
             }
         }
 
@@ -894,6 +935,77 @@ impl Renderer {
                     );
                 }
 
+                // Stance / Poise Bar
+                if t.poise_max_tenths > 0 {
+                    let is_broken = t.poise_broken || t.poise_cur_tenths == 0;
+                    let poise_frac = if is_broken {
+                        0.0
+                    } else {
+                        (t.poise_cur_tenths as f32 / t.poise_max_tenths as f32).clamp(0.0, 1.0)
+                    };
+                    let (l_plbl, _, _) = self.layout("韧性", &fmt_gauge_lbl, 60.0 * s, 15.0 * s)?;
+                    self.draw_text(&l_plbl, pad_x, poise_row_y, &b_gold, &text_shadow, s);
+
+                    let (poise_text, val_brush) = if is_broken {
+                        ("失衡!".to_string(), self.brush(rgba(245, 168, 76, 0.98))?)
+                    } else {
+                        let cur = (t.poise_cur_tenths + 5) / 10;
+                        let max = ((t.poise_max_tenths + 5) / 10).max(1);
+                        let txt = if t.poise_cur_tenths < t.poise_max_tenths && t.poise_recover_tenths > 0 {
+                            format!(
+                                "{cur} / {max} · {}.{}s",
+                                t.poise_recover_tenths / 10,
+                                t.poise_recover_tenths % 10
+                            )
+                        } else {
+                            format!("{cur} / {max}")
+                        };
+                        (txt, self.brush(rgba(232, 220, 194, 0.96))?)
+                    };
+                    let (l_pval, _, _) = self.layout(&poise_text, &fmt_gauge_val, inner_w - 50.0 * s, 15.0 * s)?;
+                    self.draw_text(&l_pval, pad_x + 50.0 * s, poise_row_y, &val_brush, &text_shadow, s);
+
+                    let p_fill = if is_broken {
+                        self.brush(rgba(242, 138, 66, 0.95))?
+                    } else {
+                        self.brush(rgba(224, 184, 96, 0.94))?
+                    };
+                    let p_border = self.brush(rgba(186, 152, 88, 0.38))?;
+                    unsafe {
+                        self.dc_rt.FillRectangle(
+                            &D2D_RECT_F {
+                                left: pad_x,
+                                top: poise_bar_y,
+                                right: pad_x + bar_w,
+                                bottom: poise_bar_y + 3.5 * s,
+                            },
+                            &track_brush,
+                        );
+                        if poise_frac > 0.0 {
+                            self.dc_rt.FillRectangle(
+                                &D2D_RECT_F {
+                                    left: pad_x,
+                                    top: poise_bar_y,
+                                    right: pad_x + bar_w * poise_frac,
+                                    bottom: poise_bar_y + 3.5 * s,
+                                },
+                                &p_fill,
+                            );
+                        }
+                        self.dc_rt.DrawRectangle(
+                            &D2D_RECT_F {
+                                left: pad_x,
+                                top: poise_bar_y,
+                                right: pad_x + bar_w,
+                                bottom: poise_bar_y + 3.5 * s,
+                            },
+                            &p_border,
+                            0.7 * s,
+                            None,
+                        );
+                    }
+                }
+
                 // Weaknesses row
                 if weak_row_h > 0.0 {
                     let row_lbl = if t.balanced_text.is_some() {
@@ -971,6 +1083,73 @@ impl Renderer {
                         let st_brush = self.brush(rgba(rgb.0, rgb.1, rgb.2, 0.95))?;
                         self.draw_text(&l_st, sx, status_row_y, &st_brush, &text_shadow, s);
                         sx += sw + 5.0 * s;
+                    }
+                }
+
+                // Live Status Buildup Gauges (2-column grid)
+                if !t.status_gauges.is_empty() {
+                    let g_track = self.brush(rgba(26, 22, 19, 0.92))?;
+                    for (idx, g) in t.status_gauges.iter().enumerate() {
+                        let col = idx % 2;
+                        let row = idx / 2;
+                        let cx = pad_x + col as f32 * (gauge_cell_w + col_gap);
+                        let cy = gauge_grid_y + row as f32 * (gauge_row_h + gauge_row_gap);
+                        let rgb = status_color(g.kind);
+                        let active = g.buildup > 0;
+
+                        let lbl_alpha = if active { 0.98 } else { 0.78 };
+                        let lbl_brush = self.brush(rgba(rgb.0, rgb.1, rgb.2, lbl_alpha))?;
+                        let val_brush = if active { &b_parchment } else { &b_muted };
+
+                        let (l_glbl, _, _) = self.layout(&g.label, &fmt_gauge_lbl, 52.0 * s, 15.0 * s)?;
+                        self.draw_text(&l_glbl, cx, cy, &lbl_brush, &text_shadow, s);
+
+                        let val_txt = format!("{}/{}", g.buildup, g.max);
+                        let (l_gval, _, _) = self.layout(&val_txt, &fmt_gauge_val, gauge_cell_w - 42.0 * s, 15.0 * s)?;
+                        self.draw_text(&l_gval, cx + 42.0 * s, cy, val_brush, &text_shadow, s);
+
+                        let bar_top = cy + 15.5 * s;
+                        let bar_bot = bar_top + 3.5 * s;
+                        let frac = (g.buildup as f32 / g.max.max(1) as f32).clamp(0.0, 1.0);
+                        let g_fill = self.brush(rgba(rgb.0, rgb.1, rgb.2, 0.95))?;
+                        let g_border = if active {
+                            self.brush(rgba(rgb.0, rgb.1, rgb.2, 0.48))?
+                        } else {
+                            self.brush(rgba(148, 136, 114, 0.25))?
+                        };
+                        unsafe {
+                            self.dc_rt.FillRectangle(
+                                &D2D_RECT_F {
+                                    left: cx,
+                                    top: bar_top,
+                                    right: cx + gauge_cell_w,
+                                    bottom: bar_bot,
+                                },
+                                &g_track,
+                            );
+                            if frac > 0.0 {
+                                self.dc_rt.FillRectangle(
+                                    &D2D_RECT_F {
+                                        left: cx,
+                                        top: bar_top,
+                                        right: cx + gauge_cell_w * frac,
+                                        bottom: bar_bot,
+                                    },
+                                    &g_fill,
+                                );
+                            }
+                            self.dc_rt.DrawRectangle(
+                                &D2D_RECT_F {
+                                    left: cx,
+                                    top: bar_top,
+                                    right: cx + gauge_cell_w,
+                                    bottom: bar_bot,
+                                },
+                                &g_border,
+                                0.7 * s,
+                                None,
+                            );
+                        }
                     }
                 }
             }

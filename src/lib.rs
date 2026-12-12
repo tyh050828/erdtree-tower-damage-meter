@@ -12,13 +12,14 @@ use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use eldenring::cs::{
-    CSBulletManager, CSFeManHudState, CSFeManImp, ChrIns, FieldInsHandle, FieldInsType,
-    MenuString, NpcParam, PlayerGameData, PlayerIns, SoloParamRepository, WorldChrMan,
+    CSBulletManager, CSFeManHudState, CSFeManImp, ChrIns, ChrInsModuleContainer, FieldInsHandle,
+    FieldInsType, MenuString, NpcParam, PlayerGameData, PlayerIns, SoloParamRepository,
+    WorldChrMan,
 };
 use eldenring::dltx::DLString;
 use fromsoftware_shared::FromStatic;
 
-use overlay::{HudSnapshot, PlayerHudRow, TargetHudInfo};
+use overlay::{HudSnapshot, PlayerHudRow, StatusGaugeHud, TargetHudInfo};
 
 const API_VERSION: u32 = 1;
 const SCOPE_CLIENT_ONLY: u32 = 0;
@@ -180,10 +181,16 @@ static METER: OnceLock<Mutex<MeterState>> = OnceLock::new();
 struct EnemyResistProfile {
     hp: i32,
     max_hp: i32,
+    poise_cur: f32,
+    poise_max: f32,
+    poise_recover: f32,
+    poise_broken: bool,
     /// `[标准, 斩击, 打击, 突刺, 魔力, 火, 雷, 圣]`
     damage_cuts: [f32; 8],
     /// `[出血, 冻伤, 腐败, 中毒, 催眠]` -> `(raw_resist, has_immunity_speffect)`
     status_resists: [(u16, bool); 5],
+    /// `CSChrResistModule`: `(remaining[7], max[7])` in order `[0=毒, 1=腐败, 2=出血, 3=咒死, 4=冻伤, 5=催眠, 6=发狂]`
+    live_resists: Option<([i32; 7], [i32; 7])>,
 }
 
 #[derive(Debug, Clone)]
@@ -849,7 +856,7 @@ impl MeterState {
             if self.last_diag_key != Some(key) {
                 self.last_diag_key = Some(key);
                 logs.push(format!(
-                    "target_diag layer={} locked_flag={} locked_handle=0x{:08x} boss_slots={} tag_slots={} resolved_sel=0x{:08x} npc_param={} hp={}/{} name=\"{}\" cuts={:?}",
+                    "target_diag layer={} locked_flag={} locked_handle=0x{:08x} boss_slots={} tag_slots={} resolved_sel=0x{:08x} npc_param={} hp={}/{} poise={:.1}/{:.1} resist_ok={} name=\"{}\" cuts={:?}",
                     res.source_layer,
                     poll.locked_flag,
                     poll.locked_handle_raw,
@@ -859,6 +866,9 @@ impl MeterState {
                     res.npc_param_id,
                     res.profile.hp,
                     res.profile.max_hp,
+                    res.profile.poise_cur,
+                    res.profile.poise_max,
+                    res.profile.live_resists.is_some(),
                     res.name,
                     res.profile.damage_cuts
                 ));
@@ -1080,18 +1090,108 @@ fn build_target_hud_info(
         .map(|idx| STATUS_LABELS[idx].to_string())
         .collect();
 
+    let (poise_cur_tenths, poise_max_tenths, poise_recover_tenths, poise_broken) =
+        if profile.poise_max.is_finite() && profile.poise_max > 0.05 {
+            let max_t = (profile.poise_max * 10.0).round().max(1.0) as u32;
+            let cur_t = (profile.poise_cur.clamp(0.0, profile.poise_max) * 10.0).round() as u32;
+            let rec_t = if profile.poise_recover.is_finite() && profile.poise_recover > 0.05 {
+                (profile.poise_recover * 10.0).round().min(6000.0) as u16
+            } else {
+                0
+            };
+            (cur_t, max_t, rec_t, profile.poise_broken)
+        } else {
+            (0, 0, 0, false)
+        };
+
+    let status_gauges = build_status_gauges(profile);
+
     TargetHudInfo {
         name,
         is_locked,
         hp: profile.hp,
         max_hp: profile.max_hp,
+        poise_cur_tenths,
+        poise_max_tenths,
+        poise_recover_tenths,
+        poise_broken,
         weak_tags,
         weak_is_true_vuln,
         balanced_text,
         resist_tags,
         status_vuln,
         status_immune,
+        status_gauges,
     }
+}
+
+fn build_status_gauges(profile: &EnemyResistProfile) -> Vec<StatusGaugeHud> {
+    let Some((rem, max)) = profile.live_resists else {
+        return Vec::new();
+    };
+    // Primary 5 statuses mapped to CSChrResistModule indices:
+    // 0=出血->2, 1=冻伤->4, 2=腐败->1, 3=中毒->0, 4=催眠->5
+    const PRIMARY_MOD_IDX: [usize; 5] = [2, 4, 1, 0, 5];
+
+    let mut active_gauges: Vec<(f32, usize, StatusGaugeHud)> = Vec::new();
+    let mut idle_gauges: Vec<StatusGaugeHud> = Vec::new();
+
+    for (kind, &mod_idx) in PRIMARY_MOD_IDX.iter().enumerate() {
+        let mod_max = max[mod_idx];
+        let mod_rem = rem[mod_idx];
+        if mod_max <= 0 || mod_max >= 99_999 {
+            continue;
+        }
+        let (raw, has_imm_sp) = profile.status_resists[kind];
+        let is_param_immune = raw == 0 || raw >= 999 || has_imm_sp;
+        let has_real_buildup = mod_rem < mod_max;
+        if is_param_immune && !has_real_buildup {
+            continue;
+        }
+        let buildup = (mod_max - mod_rem).clamp(0, mod_max);
+        let gauge = StatusGaugeHud {
+            label: STATUS_LABELS[kind].to_string(),
+            kind: kind as u8,
+            buildup,
+            max: mod_max,
+        };
+        if buildup > 0 {
+            let ratio = buildup as f32 / mod_max.max(1) as f32;
+            active_gauges.push((ratio, kind, gauge));
+        } else {
+            idle_gauges.push(gauge);
+        }
+    }
+
+    // Secondary statuses (发狂 / 咒死): show only while actively building up
+    for (order_idx, &(kind, label, mod_idx)) in [(5u8, "发狂", 6usize), (6u8, "咒死", 3usize)]
+        .iter()
+        .enumerate()
+    {
+        let mod_max = max[mod_idx];
+        let mod_rem = rem[mod_idx];
+        if mod_max > 0 && mod_max < 99_999 && mod_rem < mod_max {
+            let buildup = (mod_max - mod_rem).clamp(0, mod_max);
+            if buildup > 0 {
+                let ratio = buildup as f32 / mod_max.max(1) as f32;
+                active_gauges.push((
+                    ratio,
+                    5 + order_idx,
+                    StatusGaugeHud {
+                        label: label.to_string(),
+                        kind,
+                        buildup,
+                        max: mod_max,
+                    },
+                ));
+            }
+        }
+    }
+
+    active_gauges.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut out: Vec<StatusGaugeHud> = active_gauges.into_iter().map(|(_, _, g)| g).collect();
+    out.extend(idle_gauges);
+    out
 }
 
 fn safe_read_dl_string<T: eldenring::dltx::DLStringKind>(dl: &DLString<T>) -> Option<String> {
@@ -1214,6 +1314,32 @@ fn infer_guest_attacker(
     best_mate.and_then(|(sel, d2)| (d2 <= 64.0 && d2 < local_d2 && d2 < summon_d2).then_some(sel))
 }
 
+const RESIST_SLOT_OFFSET: usize = offset_of!(ChrInsModuleContainer, time_act) + 8;
+
+fn read_resist_module(chr: &ChrIns) -> Option<([i32; 7], [i32; 7])> {
+    catch_unwind(AssertUnwindSafe(|| {
+        let container_ptr = (&*chr.modules) as *const ChrInsModuleContainer as *const u8;
+        if (container_ptr as usize) <= 0x10000 {
+            return None;
+        }
+        let resist_ptr =
+            unsafe { (container_ptr.add(RESIST_SLOT_OFFSET) as *const usize).read_unaligned() };
+        if resist_ptr <= 0x10000 || !resist_ptr.is_multiple_of(8) {
+            return None;
+        }
+        let remaining = unsafe { ((resist_ptr + 0x10) as *const [i32; 7]).read_unaligned() };
+        let max = unsafe { ((resist_ptr + 0x2C) as *const [i32; 7]).read_unaligned() };
+        let has_valid = max.iter().any(|&v| (1..=1_000_000).contains(&v));
+        let has_corrupt = max.iter().any(|&v| v < -1000);
+        if !has_valid || has_corrupt {
+            return None;
+        }
+        Some((remaining, max))
+    }))
+    .ok()
+    .flatten()
+}
+
 fn extract_profile(chr: &ChrIns, params: &SoloParamRepository) -> Option<EnemyResistProfile> {
     let npc = params.get::<NpcParam>(chr.npc_param_id as u32)?;
     let mut immune_flags = [false; 5];
@@ -1224,9 +1350,29 @@ fn extract_profile(chr: &ChrIns, params: &SoloParamRepository) -> Option<EnemyRe
             }
         }
     }
+    let sa = &chr.modules.super_armor;
+    let poise_cur = if sa.sa_durability.is_finite() {
+        sa.sa_durability
+    } else {
+        0.0
+    };
+    let poise_max = if sa.sa_durability_max.is_finite() {
+        sa.sa_durability_max
+    } else {
+        0.0
+    };
+    let poise_recover = if sa.recover_time.is_finite() {
+        sa.recover_time
+    } else {
+        0.0
+    };
     Some(EnemyResistProfile {
         hp: chr.modules.data.hp,
         max_hp: chr.modules.data.max_hp,
+        poise_cur,
+        poise_max,
+        poise_recover,
+        poise_broken: sa.poise_broken_state,
         damage_cuts: [
             npc.neutral_damage_cut_rate(),
             npc.slash_damage_cut_rate(),
@@ -1244,6 +1390,7 @@ fn extract_profile(chr: &ChrIns, params: &SoloParamRepository) -> Option<EnemyRe
             (npc.resist_poison(), immune_flags[3]),
             (npc.resist_sleep(), immune_flags[4]),
         ],
+        live_resists: read_resist_module(chr),
     })
 }
 
@@ -1833,7 +1980,7 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
 
     let desc = TowerModDesc {
         id: c"community.combat_damage".as_ptr(),
-        version: c"1.3.3".as_ptr(),
+        version: c"1.4.0".as_ptr(),
         name: c"弱点侦测 & 伤害统计（Demo）".as_ptr(),
         author: c"tyh050828".as_ptr(),
         scope: SCOPE_CLIENT_ONLY,
@@ -1863,7 +2010,7 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
 
     (api_ref.log_message)(
         handle,
-        c"loaded v1.3.3 (lock-on-only target weakness + Seamless Co-op DPS + RVA-free ER 2.7.2.0)"
+        c"loaded v1.4.0 (lock-on target poise + status gauges + Seamless Co-op DPS + RVA-free ER 2.7.2.0)"
             .as_ptr(),
     );
     TOWER_OK
@@ -2078,8 +2225,13 @@ mod tests {
         let radagon = EnemyResistProfile {
             hp: 13_339,
             max_hp: 13_339,
+            poise_cur: 80.0,
+            poise_max: 80.0,
+            poise_recover: 0.0,
+            poise_broken: false,
             damage_cuts: [0.9, 0.65, 0.9, 0.65, 0.8, 1.0, 0.8, 0.2],
             status_resists: [(999, false), (320, false), (320, false), (550, false), (999, false)],
+            live_resists: None,
         };
         let info = build_target_hud_info("“碎星”拉塔恩".into(), true, &radagon);
         assert_eq!(info.name, "“碎星”拉塔恩");
@@ -2098,8 +2250,13 @@ mod tests {
         let avatar = EnemyResistProfile {
             hp: 14_200,
             max_hp: 14_200,
+            poise_cur: 42.4,
+            poise_max: 120.0,
+            poise_recover: 4.2,
+            poise_broken: false,
             damage_cuts: [0.9, 1.0, 0.8, 0.9, 0.8, 1.4, 0.8, 0.6],
             status_resists: [(320, true), (280, true), (310, false), (310, false), (999, false)],
+            live_resists: None,
         };
         let avatar_info = build_target_hud_info("黄金树化身".into(), true, &avatar);
         assert!(avatar_info.weak_is_true_vuln);
@@ -2109,8 +2266,13 @@ mod tests {
         let balanced = EnemyResistProfile {
             hp: 8_000,
             max_hp: 8_000,
+            poise_cur: 0.0,
+            poise_max: 0.0,
+            poise_recover: 0.0,
+            poise_broken: false,
             damage_cuts: [0.8; 8],
             status_resists: [(999, false); 5],
+            live_resists: None,
         };
         let bal_info = build_target_hud_info("均衡目标".into(), false, &balanced);
         assert_eq!(bal_info.balanced_text.as_deref(), Some("全属性均衡 (减伤 20%)"));
@@ -2128,8 +2290,13 @@ mod tests {
         let radahn_profile = EnemyResistProfile {
             hp: 25_000,
             max_hp: 25_000,
+            poise_cur: 90.0,
+            poise_max: 120.0,
+            poise_recover: 3.5,
+            poise_broken: false,
             damage_cuts: [1.0, 1.1, 0.9, 1.0, 0.9, 0.9, 0.9, 1.2],
             status_resists: [(320, false), (320, false), (320, false), (400, false), (999, false)],
+            live_resists: None,
         };
         let logs = meter.apply_world_poll(LiveWorldPoll {
             world_ok: true,
@@ -2442,5 +2609,72 @@ mod tests {
         assert_eq!(format_duration(59_999), "60.0s");
         assert_eq!(format_duration(60_000), "1m00.0s");
         assert_eq!(format_duration(78_400), "1m18.4s");
+    }
+
+    #[test]
+    fn resist_module_container_offset_is_exact() {
+        assert_eq!(offset_of!(ChrInsModuleContainer, time_act) + 8, 0x20);
+        assert_eq!(offset_of!(ChrInsModuleContainer, behavior) - 8, 0x20);
+        assert_eq!(RESIST_SLOT_OFFSET, 0x20);
+    }
+
+    #[test]
+    fn poise_and_status_gauges_compute_and_sort_cleanly() {
+        // CSChrResistModule order: [0=毒, 1=腐败, 2=出血, 3=咒死, 4=冻伤, 5=催眠, 6=发狂]
+        let rem = [400, 210, 120, 999, 100, 999, 180];
+        let max = [400, 310, 320, 999, 500, 999, 300];
+        let profile = EnemyResistProfile {
+            hp: 10_000,
+            max_hp: 15_000,
+            poise_cur: 42.36,
+            poise_max: 80.0,
+            poise_recover: 4.18,
+            poise_broken: false,
+            damage_cuts: [1.0; 8],
+            // Primary order: [出血, 冻伤, 腐败, 中毒, 催眠]
+            status_resists: [
+                (320, false),
+                (500, false),
+                (310, false),
+                (400, false),
+                (999, false),
+            ],
+            live_resists: Some((rem, max)),
+        };
+
+        let hud = build_target_hud_info("测试Boss".into(), true, &profile);
+        assert_eq!(hud.poise_cur_tenths, 424);
+        assert_eq!(hud.poise_max_tenths, 800);
+        assert_eq!(hud.poise_recover_tenths, 42);
+        assert!(!hud.poise_broken);
+
+        // Active ratios: 冻伤 400/500=0.80, 出血 200/320=0.625, 发狂 120/300=0.40, 腐败 100/310=0.323
+        // Idle non-immune: 中毒 0/400; 催眠 (999) & 咒死 (0 buildup) excluded
+        let labels: Vec<(&str, i32, i32)> = hud
+            .status_gauges
+            .iter()
+            .map(|g| (g.label.as_str(), g.buildup, g.max))
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                ("冻伤", 400, 500),
+                ("出血", 200, 320),
+                ("发狂", 120, 300),
+                ("腐败", 100, 310),
+                ("中毒", 0, 400),
+            ]
+        );
+
+        let broken_profile = EnemyResistProfile {
+            poise_cur: 0.0,
+            poise_max: 80.0,
+            poise_recover: 0.0,
+            poise_broken: true,
+            ..profile
+        };
+        let broken_hud = build_target_hud_info("失衡Boss".into(), true, &broken_profile);
+        assert!(broken_hud.poise_broken);
+        assert_eq!(broken_hud.poise_cur_tenths, 0);
     }
 }
