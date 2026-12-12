@@ -1,0 +1,65 @@
+# 弱点侦测 & 伤害统计 / Weakness & DPS Meter
+
+基于 tamikip 的黄金树爬塔（Erdtree Tower）：https://github.com/tamikip/erdtree-tower
+
+适用 **黄金树爬塔 2.6.0+（Plugin SDK v1）** 的纯客户端创意工坊扩展模组（`scope: "client"` / `TOWER_SCOPE_CLIENT_ONLY`）：**不参与联机校验**，可单方面安装并与原版或其他队友正常联机。
+
+## 功能说明
+
+### 1. 右上角黄金树风格实时 HUD 浮窗
+在原版右上角「本局用时 / 本场用时」计时卡正下方渲染一张暗黑黑曜石与古铜金风格的轻量实时统计面板（鼠标完全穿透，零 DX12 Hook 冲突）：
+
+- **单人 & 无缝联机分人伤害排行**：
+  - **单人模式**：实时显示本场总伤害、实时秒伤（DPS）、最高单次伤害、命中次数与战斗耗时；
+  - **无缝联机（Seamless Co-op）模式**：自动识别同场联机队友，按每位玩家单独统计独立伤害、秒伤与伤害占比（`xx%`），实时以占比进度条展示队伍输出排行榜（房主直接按 `last_hit_by` 精确核销、无重复记账；3～4 人客机结合 `CSBulletManager` 弹体归属与近战距离估算）；若存在骨灰召唤物或异常状态伤害也会单独列明。
+- **实时目标弱点与耐性面板**（5 层免 RVA 句柄解析：锁定句柄 -> 锁定坐标/目标锁定标志 -> 敌人血条标签 -> Boss 大血条 -> 25m 内活跃战斗敌人；`v1.3.1+` 彻底移除版本绑定 RVA 调用，兼容艾尔登法环 2.6.x / 2.7.2.0 等版本）：
+  - 直接从当前游戏内存中的 `NpcParam` 与生效 `SpEffect` 实时读取数据，原版、DLC 与黑环/ERTE/花眼等自定义 Mod Boss 全部自动识别；
+  - 显示 Boss 名称（本地化中文）、实时血条与 HP、**属性弱点 / 最佳输出属性**、**高抗属性（≥35% 减伤）** 与 **异常耐性 / 免疫状态**；
+  - 战斗结束后面板保留 10 秒最终战绩总结后自动隐藏。
+
+### 2. 顶部横幅与日志备份记录
+- 每场清房或中途战败时仍保留游戏内顶部横幅汇总与 `PLUGIN[community.combat_damage]` 详细日志。
+
+## 本地安装测试
+
+- **通过启动器创意工坊安装**：会自动下载并注册启用。
+- **手动本地测试**：将编译好的 `combat_damage_meter.dll` 放入游戏爬塔目录下的 `plugins/`，并在 `plugins/natives.toml` 中注册（或在启动器「设置 -> 插件管理」中启用）：
+
+```text
+ELDEN RING/MOD/<你的爬塔目录>/plugins/combat_damage_meter.dll
+```
+
+在 `plugins/natives.toml` 中追加：
+
+```toml
+[[natives]]
+id = 'combat_damage_meter'
+path = 'plugins/combat_damage_meter.dll'
+enabled = true
+```
+
+> 浮窗模式需在游戏画面设置中使用 **无边框窗口 / 窗口模式**（绝大多数爬塔默认无边框窗口）。独占全屏下 Topmost 透明浮窗无法盖过游戏帧，但清房/战败顶部横幅仍可正常显示。
+
+## 本地构建与测试
+
+```bash
+cargo test --target x86_64-pc-windows-msvc
+cargo build --release --target x86_64-pc-windows-msvc
+```
+
+编译产物位于 `target/x86_64-pc-windows-msvc/release/combat_damage_meter.dll`。
+
+## 上架启动器创意工坊（3 步）
+
+1. 在 GitHub 创建一个**公开仓库**，上传本目录所有文件（上传前可按需修改 `erdtree-tower-mod.json` 与 `src/lib.rs` 中的 `id` 与 `author`）。
+2. 在 GitHub 仓库主页右侧 **About -> Topics** 中添加标签：`erdtree-tower-mod`。
+3. 推送版本 tag（例如 `v1.3.2`），GitHub Actions 会自动编译测试并发布包含 `combat_damage_meter.dll` 的 Release，随后启动器「创意工坊 -> 纯客户端」会自动抓取展示：
+
+```bash
+git tag v1.3.2
+git push origin v1.3.2
+```
+
+## 协议
+
+代码部分以 GPL-3.0-or-later 发布。

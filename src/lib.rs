@@ -1,0 +1,2455 @@
+//! 黄金树爬塔（Erdtree Tower）纯客户端创意工坊插件：
+//! 右上角实时 HUD 浮窗（单人/无缝联机分人伤害排行 + 实时秒伤 + 锁定弱点侦测）。
+//! 基于 Erdtree Tower Plugin SDK v1 (`erdtree_tower_api_v1.h`)，`scope = TOWER_SCOPE_CLIENT_ONLY`。
+
+mod overlay;
+
+use std::collections::{HashMap, HashSet};
+use std::ffi::{CString, c_char};
+use std::mem::offset_of;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use eldenring::cs::{
+    CSBulletManager, CSFeManHudState, CSFeManImp, ChrIns, FieldInsHandle, FieldInsType,
+    MenuString, NpcParam, PlayerGameData, PlayerIns, SoloParamRepository, WorldChrMan,
+};
+use eldenring::dltx::DLString;
+use fromsoftware_shared::FromStatic;
+
+use overlay::{HudSnapshot, PlayerHudRow, TargetHudInfo};
+
+const API_VERSION: u32 = 1;
+const SCOPE_CLIENT_ONLY: u32 = 0;
+const TOWER_OK: i32 = 0;
+const TOWER_ERR_INVALID_ARG: i32 = -1;
+const CLEAR_FLUSH_GRACE_MS: u64 = 120;
+const NOTICE_DURATION_MS: u32 = 5500;
+const COMBAT_POLL_INTERVAL_MS: u64 = 50;
+const IDLE_POLL_INTERVAL_MS: u64 = 100;
+const POST_COMBAT_HUD_MS: u64 = 10_000;
+
+const DAMAGE_TYPE_LABELS: [&str; 8] = ["标准", "斩击", "打击", "突刺", "魔力", "火", "雷", "圣"];
+const STATUS_LABELS: [&str; 5] = ["出血", "冻伤", "腐败", "中毒", "催眠"];
+const STATUS_IMMUNITY_SPEFFECTS: [i32; 5] = [90020, 90040, 90010, 90000, 90060];
+
+#[repr(C)]
+pub struct TowerModDesc {
+    pub id: *const c_char,
+    pub version: *const c_char,
+    pub name: *const c_char,
+    pub author: *const c_char,
+    pub scope: u32,
+}
+
+#[repr(C)]
+pub struct TowerEmberDef {
+    pub id: *const c_char,
+    pub name: *const c_char,
+    pub effect: *const c_char,
+    pub quality: u8,
+    pub class_mask: u8,
+    pub weight: u16,
+}
+
+#[repr(C)]
+pub struct TowerClassDef {
+    pub id: *const c_char,
+    pub name: *const c_char,
+    pub role: *const c_char,
+    pub passive_name: *const c_char,
+    pub passive_desc: *const c_char,
+    pub base_class_index: u8,
+    pub starting_talisman: u32,
+    pub starting_items: *const [i32; 3],
+    pub starting_item_count: u32,
+}
+
+#[repr(C)]
+pub struct TowerBossAffixDef {
+    pub id: *const c_char,
+    pub title: *const c_char,
+    pub desc: *const c_char,
+    pub weight: u16,
+    pub hp_rate: f32,
+    pub atk_rate: f32,
+    pub damage_cut_rate: f32,
+}
+
+#[repr(C)]
+pub struct TowerEventDef {
+    pub id: *const c_char,
+    pub title: *const c_char,
+    pub desc: *const c_char,
+    pub weight: u16,
+    pub min_act: u8,
+}
+
+#[repr(C)]
+pub struct TowerShopItemDef {
+    pub id: *const c_char,
+    pub item_kind: u8,
+    pub item_id: i32,
+    pub price: i32,
+    pub quantity: i16,
+    pub weight: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct TowerRunSnapshot {
+    pub active: u8,
+    pub in_combat: u8,
+    pub act: u8,
+    pub base_class_index: u8,
+    pub node_id: u32,
+    pub seed: u64,
+    pub player_hp: i32,
+    pub player_max_hp: i32,
+    pub player_fp: i32,
+    pub player_max_fp: i32,
+}
+
+#[repr(C)]
+pub struct TowerTickContext {
+    pub snapshot: TowerRunSnapshot,
+    pub uptime_ms: u64,
+}
+
+#[repr(C)]
+pub struct TowerRunContext {
+    pub snapshot: TowerRunSnapshot,
+}
+
+#[repr(C)]
+pub struct TowerRoomContext {
+    pub snapshot: TowerRunSnapshot,
+    pub room_kind: u8,
+    pub cleared: u8,
+    pub custom_event_id: *const c_char,
+}
+
+#[repr(C)]
+pub struct TowerHitContext {
+    pub target_is_player: u8,
+    pub attacker_is_player: u8,
+    pub damage: i32,
+    pub hp_before: i32,
+}
+
+#[repr(C)]
+pub struct TowerHooksV1 {
+    pub on_tick: Option<extern "C" fn(*const TowerTickContext)>,
+    pub on_run_start: Option<extern "C" fn(*const TowerRunContext)>,
+    pub on_room_enter: Option<extern "C" fn(*const TowerRoomContext)>,
+    pub on_room_clear: Option<extern "C" fn(*const TowerRoomContext)>,
+    pub on_damage_hit: Option<extern "C" fn(*const TowerHitContext)>,
+    pub on_player_dodge: Option<extern "C" fn(*const TowerTickContext)>,
+}
+
+#[repr(C)]
+pub struct TowerPluginApiV1 {
+    pub api_version: u32,
+    pub struct_size: u32,
+    pub register_mod: extern "C" fn(*const TowerModDesc) -> i32,
+    pub log_message: extern "C" fn(i32, *const c_char),
+    pub register_ember: extern "C" fn(i32, *const TowerEmberDef) -> i32,
+    pub register_class: extern "C" fn(i32, *const TowerClassDef) -> i32,
+    pub register_boss_affix: extern "C" fn(i32, *const TowerBossAffixDef) -> i32,
+    pub register_event: extern "C" fn(i32, *const TowerEventDef) -> i32,
+    pub register_shop_item: extern "C" fn(i32, *const TowerShopItemDef) -> i32,
+    pub register_hooks: extern "C" fn(i32, *const TowerHooksV1) -> i32,
+    pub give_item: extern "C" fn(i32, i32, i32) -> i32,
+    pub apply_player_speffect: extern "C" fn(i32) -> i32,
+    pub remove_player_speffect: extern "C" fn(i32) -> i32,
+    pub show_notice: extern "C" fn(*const c_char, u32) -> i32,
+    pub has_custom_ember: extern "C" fn(*const c_char) -> i32,
+    pub grant_custom_ember: extern "C" fn(*const c_char) -> i32,
+    pub get_custom_state: extern "C" fn(*const c_char, *mut c_char, u32) -> i32,
+    pub set_custom_state: extern "C" fn(*const c_char, *const c_char) -> i32,
+    pub query_run_snapshot: extern "C" fn(*mut TowerRunSnapshot) -> i32,
+    pub register_fmg_text: extern "C" fn(i32, *const c_char) -> i32,
+}
+
+static HOST_API: AtomicUsize = AtomicUsize::new(0);
+static MOD_HANDLE: AtomicI32 = AtomicI32::new(-1);
+static METER: OnceLock<Mutex<MeterState>> = OnceLock::new();
+
+#[derive(Debug, Clone, PartialEq)]
+struct EnemyResistProfile {
+    hp: i32,
+    max_hp: i32,
+    /// `[标准, 斩击, 打击, 突刺, 魔力, 火, 雷, 圣]`
+    damage_cuts: [f32; 8],
+    /// `[出血, 冻伤, 腐败, 中毒, 催眠]` -> `(raw_resist, has_immunity_speffect)`
+    status_resists: [(u16, bool); 5],
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedTarget {
+    selector: u32,
+    npc_param_id: i32,
+    name: String,
+    is_locked: bool,
+    source_layer: u8,
+    profile: EnemyResistProfile,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct EnemySample {
+    selector: u32,
+    hp: i32,
+    last_hit_by: u32,
+    fallback_attacker: Option<u32>,
+}
+
+#[derive(Debug, Clone)]
+struct LiveWorldPoll {
+    world_ok: bool,
+    fe_ok: bool,
+    params_ok: bool,
+    fe_err: Option<String>,
+    world_err: Option<String>,
+    params_err: Option<String>,
+    panic_note: Option<String>,
+    hud_visible: bool,
+    locked_flag: bool,
+    locked_handle_raw: u32,
+    boss_slots: usize,
+    tag_slots: usize,
+    local_player: Option<(u32, String)>,
+    teammates: Vec<(u32, String)>,
+    summon_selectors: Vec<u32>,
+    enemy_samples: Vec<EnemySample>,
+    target: Option<ResolvedTarget>,
+}
+
+impl Default for LiveWorldPoll {
+    fn default() -> Self {
+        Self {
+            world_ok: false,
+            fe_ok: false,
+            params_ok: false,
+            fe_err: None,
+            world_err: None,
+            params_err: None,
+            panic_note: None,
+            hud_visible: true,
+            locked_flag: false,
+            locked_handle_raw: u32::MAX,
+            boss_slots: 0,
+            tag_slots: 0,
+            local_player: None,
+            teammates: Vec::new(),
+            summon_selectors: Vec::new(),
+            enemy_samples: Vec::new(),
+            target: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FinishedReport {
+    banner: String,
+    log_line: String,
+}
+
+#[derive(Debug, Clone)]
+struct PlayerCombatStats {
+    selector: u32,
+    name: String,
+    is_local: bool,
+    color_idx: u8,
+    damage: u64,
+    hits: u32,
+    max_hit: u64,
+}
+
+#[derive(Debug, Clone)]
+struct LastCombatSummary {
+    player_damage: u64,
+    other_enemy_damage: u64,
+    dps: u64,
+    max_hit: u64,
+    hits: u32,
+    duration_ms: u64,
+    finished_at_ms: u64,
+    party_rows: Vec<PlayerHudRow>,
+    header_label: String,
+    total_enemy_damage: u64,
+}
+
+#[derive(Debug, Clone)]
+struct CombatSession {
+    fight_index: u32,
+    act: u8,
+    room_kind: u8,
+    node_id: u32,
+    start_ms: Option<u64>,
+    end_ms: Option<u64>,
+    pending_flush_at_ms: Option<u64>,
+    cleared: bool,
+    player_damage: u64,
+    other_enemy_damage: u64,
+    player_hits: u32,
+    max_player_hit: i32,
+    player_taken_damage: u64,
+    player_taken_hits: u32,
+    players: Vec<PlayerCombatStats>,
+    enemy_hp: HashMap<u32, i32>,
+    local_unmatched_hit_dmg: u64,
+    other_unmatched_hit_dmg: u64,
+    unattributed_damage: u64,
+}
+
+impl CombatSession {
+    fn new(
+        fight_index: u32,
+        act: u8,
+        room_kind: u8,
+        node_id: u32,
+        start_ms: Option<u64>,
+        local_player: Option<&(u32, String)>,
+        teammates: &[(u32, String)],
+    ) -> Self {
+        let mut s = Self {
+            fight_index,
+            act,
+            room_kind,
+            node_id,
+            start_ms,
+            end_ms: None,
+            pending_flush_at_ms: None,
+            cleared: false,
+            player_damage: 0,
+            other_enemy_damage: 0,
+            player_hits: 0,
+            max_player_hit: 0,
+            player_taken_damage: 0,
+            player_taken_hits: 0,
+            players: Vec::new(),
+            enemy_hp: HashMap::new(),
+            local_unmatched_hit_dmg: 0,
+            other_unmatched_hit_dmg: 0,
+            unattributed_damage: 0,
+        };
+        s.sync_players(local_player, teammates);
+        s
+    }
+
+    fn ensure_local_slot(&mut self, selector: u32, name: String) -> usize {
+        if let Some(idx) = self.players.iter().position(|p| p.is_local) {
+            if self.players[idx].selector == u32::MAX && selector != u32::MAX {
+                self.players[idx].selector = selector;
+            }
+            if !name.is_empty() && name != "我" {
+                self.players[idx].name = name;
+            }
+            return idx;
+        }
+        self.players.push(PlayerCombatStats {
+            selector,
+            name: if name.is_empty() { "我".into() } else { name },
+            is_local: true,
+            color_idx: 0,
+            damage: 0,
+            hits: 0,
+            max_hit: 0,
+        });
+        self.players.len() - 1
+    }
+
+    fn sync_players(&mut self, local_player: Option<&(u32, String)>, teammates: &[(u32, String)]) {
+        if let Some((sel, name)) = local_player {
+            self.ensure_local_slot(*sel, name.clone());
+        }
+        for (sel, name) in teammates {
+            if let Some(p) = self.players.iter_mut().find(|p| p.selector == *sel) {
+                if !name.is_empty() && !name.starts_with("队友") {
+                    p.name = name.clone();
+                }
+            } else {
+                let next_color = (self.players.iter().filter(|p| !p.is_local).count() + 1)
+                    .min(4) as u8;
+                self.players.push(PlayerCombatStats {
+                    selector: *sel,
+                    name: name.clone(),
+                    is_local: false,
+                    color_idx: next_color,
+                    damage: 0,
+                    hits: 0,
+                    max_hit: 0,
+                });
+            }
+        }
+    }
+
+    fn credit_teammate(&mut self, selector: u32, delta: u64) -> bool {
+        let Some(mate) = self
+            .players
+            .iter_mut()
+            .find(|p| !p.is_local && p.selector == selector)
+        else {
+            return false;
+        };
+        mate.damage = mate.damage.saturating_add(delta);
+        mate.hits = mate.hits.saturating_add(1);
+        mate.max_hit = mate.max_hit.max(delta);
+        // 房主端 `damage::after_hp` 会先以 `attacker_is_player = 0` 暂记队友命中，此处精确核销防重复统计
+        let absorbed = delta.min(self.other_unmatched_hit_dmg);
+        self.other_unmatched_hit_dmg -= absorbed;
+        self.other_enemy_damage = self.other_enemy_damage.saturating_sub(absorbed);
+        true
+    }
+
+    fn apply_enemy_samples(
+        &mut self,
+        local_sel: Option<u32>,
+        teammate_selectors: &[u32],
+        summon_selectors: &[u32],
+        samples: &[EnemySample],
+    ) {
+        let two_player_no_summon = teammate_selectors.len() == 1 && summon_selectors.is_empty();
+        for &sample in samples {
+            let hp = sample.hp.max(0);
+            let Some(prev_hp) = self.enemy_hp.insert(sample.selector, hp) else {
+                continue;
+            };
+            if hp >= prev_hp {
+                continue;
+            }
+            let delta = (prev_hp - hp) as u64;
+            if local_sel.is_some_and(|l| l == sample.last_hit_by) {
+                self.local_unmatched_hit_dmg = self.local_unmatched_hit_dmg.saturating_sub(delta);
+                continue;
+            }
+            if self.credit_teammate(sample.last_hit_by, delta) {
+                continue;
+            }
+            if summon_selectors.contains(&sample.last_hit_by) {
+                let absorbed = delta.min(self.other_unmatched_hit_dmg);
+                self.other_unmatched_hit_dmg -= absorbed;
+                self.unattributed_damage = self.unattributed_damage.saturating_add(delta - absorbed);
+                continue;
+            }
+            // Unknown / unsynced last_hit_by (u32::MAX or host-synced HP update on Guest)
+            let local_absorbed = delta.min(self.local_unmatched_hit_dmg);
+            self.local_unmatched_hit_dmg -= local_absorbed;
+            let rem = delta - local_absorbed;
+            if rem > 0 {
+                if two_player_no_summon && rem >= 40 && self.credit_teammate(teammate_selectors[0], rem) {
+                    continue;
+                }
+                if let Some(fb) = sample.fallback_attacker
+                    && rem >= 20
+                    && self.credit_teammate(fb, rem)
+                {
+                    continue;
+                }
+                let other_absorbed = rem.min(self.other_unmatched_hit_dmg);
+                self.other_unmatched_hit_dmg -= other_absorbed;
+                self.unattributed_damage = self
+                    .unattributed_damage
+                    .saturating_add(rem - other_absorbed);
+            }
+        }
+    }
+
+    fn total_other_damage(&self) -> u64 {
+        self.other_enemy_damage.saturating_add(self.unattributed_damage)
+    }
+
+    fn total_all_damage(&self) -> u64 {
+        let teammate_sum: u64 = self
+            .players
+            .iter()
+            .filter(|p| !p.is_local)
+            .map(|p| p.damage)
+            .sum();
+        self.player_damage
+            .saturating_add(teammate_sum)
+            .saturating_add(self.total_other_damage())
+    }
+
+    fn live_dps(&self, now_ms: u64) -> u64 {
+        let duration_ms = now_ms.saturating_sub(self.start_ms.unwrap_or(now_ms));
+        let duration_secs = (duration_ms.max(100) as f64) / 1000.0;
+        (self.player_damage as f64 / duration_secs).round() as u64
+    }
+
+    fn build_party_rows(&self, now_ms: u64) -> Vec<PlayerHudRow> {
+        if self.players.len() <= 1 {
+            return Vec::new();
+        }
+        let duration_ms = now_ms.saturating_sub(self.start_ms.unwrap_or(now_ms));
+        let duration_secs = (duration_ms.max(100) as f64) / 1000.0;
+        let total = self.total_all_damage();
+        let other = self.total_other_damage();
+
+        let mut rows: Vec<PlayerHudRow> = self
+            .players
+            .iter()
+            .map(|p| {
+                let dps = (p.damage as f64 / duration_secs).round() as u64;
+                let share_pct = if total > 0 {
+                    ((p.damage as f64) * 100.0 / (total as f64)).round().clamp(0.0, 100.0) as u8
+                } else {
+                    0
+                };
+                PlayerHudRow {
+                    name: p.name.clone(),
+                    is_local: p.is_local,
+                    damage: p.damage,
+                    dps,
+                    share_pct,
+                    color_idx: p.color_idx,
+                }
+            })
+            .collect();
+
+        if other > 0 {
+            let dps = (other as f64 / duration_secs).round() as u64;
+            let share_pct = if total > 0 {
+                ((other as f64) * 100.0 / (total as f64)).round().clamp(0.0, 100.0) as u8
+            } else {
+                0
+            };
+            rows.push(PlayerHudRow {
+                name: "骨灰/异常".to_string(),
+                is_local: false,
+                damage: other,
+                dps,
+                share_pct,
+                color_idx: 255,
+            });
+        }
+
+        rows.sort_by(|a, b| {
+            b.damage
+                .cmp(&a.damage)
+                .then_with(|| b.is_local.cmp(&a.is_local))
+                .then_with(|| a.color_idx.cmp(&b.color_idx))
+        });
+        rows
+    }
+
+    fn finalize(self, fallback_end_ms: u64, finished_at_ms: u64) -> (FinishedReport, LastCombatSummary) {
+        let end_ms = self.end_ms.unwrap_or(fallback_end_ms);
+        let start_ms = self.start_ms.unwrap_or(end_ms);
+        let duration_ms = end_ms.saturating_sub(start_ms);
+        let duration_secs = (duration_ms.max(100) as f64) / 1000.0;
+
+        let room_label = room_kind_label(self.room_kind);
+        let status = if self.cleared { "" } else { "·战败" };
+        let prefix = format!("第{}幕·{room_label}{status} #{}", self.act, self.fight_index);
+        let dur_text = format_duration(duration_ms);
+        let max_hit = self.max_player_hit.max(0) as u64;
+        let other_damage = self.total_other_damage();
+        let total_all = self.total_all_damage();
+        let coop_mode = self.players.len() > 1;
+        let party_rows = self.build_party_rows(end_ms);
+
+        let team_dps = (total_all as f64 / duration_secs).round() as u64;
+        let local_dps = (self.player_damage as f64 / duration_secs).round() as u64;
+
+        let banner = if coop_mode {
+            let top_parts: Vec<String> = party_rows
+                .iter()
+                .take(4)
+                .map(|r| format!("{} {}({}%)", r.name, format_thousands(r.damage), r.share_pct))
+                .collect();
+            format!(
+                "{prefix} ｜ 队伍总伤 {} ｜ {} ｜ {dur_text}",
+                format_thousands(total_all),
+                top_parts.join(" · ")
+            )
+        } else if total_all == 0 {
+            format!("{prefix} ｜ 本场伤害 0 ｜ 耗时 {dur_text}")
+        } else if other_damage == 0 {
+            format!(
+                "{prefix} ｜ 本场伤害 {} ｜ 秒伤 {} ｜ 最高单次 {} ｜ {}击 · {dur_text}",
+                format_thousands(self.player_damage),
+                format_thousands(local_dps),
+                format_thousands(max_hit),
+                self.player_hits
+            )
+        } else if self.player_damage > 0 {
+            let share_pct = (self.player_damage as f64) * 100.0 / (total_all as f64);
+            format!(
+                "{prefix} ｜ 本人伤害 {}（总伤害 {} · 占比 {share_pct:.1}%）｜ 秒伤 {} ｜ 最高 {} ｜ {dur_text}",
+                format_thousands(self.player_damage),
+                format_thousands(total_all),
+                format_thousands(local_dps),
+                format_thousands(max_hit)
+            )
+        } else {
+            format!(
+                "{prefix} ｜ 本人伤害 0（敌方总掉血 {}）｜ 耗时 {dur_text}",
+                format_thousands(other_damage)
+            )
+        };
+
+        let outcome = if self.cleared { "cleared" } else { "defeat" };
+        let party_log = if coop_mode {
+            let parts: Vec<String> = party_rows
+                .iter()
+                .map(|r| format!("{}:{}({}%)", r.name, r.damage, r.share_pct))
+                .collect();
+            format!(" party=[{}]", parts.join(","))
+        } else {
+            String::new()
+        };
+        let log_line = format!(
+            "fight=#{} act={} room={} node={} outcome={} player_dmg={} other_dmg={} total_dmg={} dps={} hits={} max_hit={} taken_dmg={} taken_hits={} duration_ms={}{}",
+            self.fight_index,
+            self.act,
+            room_label,
+            self.node_id,
+            outcome,
+            self.player_damage,
+            other_damage,
+            total_all,
+            if coop_mode { team_dps } else { local_dps },
+            self.player_hits,
+            max_hit,
+            self.player_taken_damage,
+            self.player_taken_hits,
+            duration_ms,
+            party_log
+        );
+
+        let header_label = if coop_mode {
+            let tag = if self.cleared { "上场结算" } else { "上场战败" };
+            format!("{tag} · 第{}幕 {room_label} ({}人联机)", self.act, self.players.len())
+        } else {
+            let tag = if self.cleared { "上场结算" } else { "上场战败" };
+            format!("{tag} · 第{}幕 {room_label}", self.act)
+        };
+
+        let summary = LastCombatSummary {
+            player_damage: self.player_damage,
+            other_enemy_damage: other_damage,
+            dps: if coop_mode { team_dps } else { local_dps },
+            max_hit,
+            hits: self.player_hits,
+            duration_ms,
+            finished_at_ms,
+            party_rows,
+            header_label,
+            total_enemy_damage: total_all,
+        };
+
+        (FinishedReport { banner, log_line }, summary)
+    }
+}
+
+struct MeterState {
+    last_uptime_ms: u64,
+    last_hud_poll_ms: u64,
+    in_run: bool,
+    hud_visible: bool,
+    fight_index: u32,
+    active: Option<CombatSession>,
+    last_finished: Option<LastCombatSummary>,
+    cached_local_player: Option<(u32, String)>,
+    cached_teammates: Vec<(u32, String)>,
+    cached_target: Option<TargetHudInfo>,
+    last_diag_key: Option<(u32, i32, u8)>,
+    last_none_sig: Option<(bool, bool, bool, bool, usize, usize, Option<String>)>,
+    last_roster_key: Vec<(u32, String)>,
+}
+
+impl Default for MeterState {
+    fn default() -> Self {
+        Self {
+            last_uptime_ms: 0,
+            last_hud_poll_ms: 0,
+            in_run: false,
+            hud_visible: true,
+            fight_index: 0,
+            active: None,
+            last_finished: None,
+            cached_local_player: None,
+            cached_teammates: Vec::new(),
+            cached_target: None,
+            last_diag_key: None,
+            last_none_sig: None,
+            last_roster_key: Vec::new(),
+        }
+    }
+}
+
+impl MeterState {
+    fn on_run_start(&mut self) -> Option<FinishedReport> {
+        let report = self.active.take().filter(|s| s.cleared).map(|s| {
+            let (rep, sum) = s.finalize(self.last_uptime_ms, self.last_uptime_ms);
+            self.last_finished = Some(sum);
+            rep
+        });
+        if report.is_none() {
+            self.last_finished = None;
+        }
+        self.in_run = true;
+        self.fight_index = 0;
+        self.cached_target = None;
+        self.last_diag_key = None;
+        self.last_none_sig = None;
+        self.last_roster_key.clear();
+        report
+    }
+
+    fn on_room_enter(&mut self, ctx: &TowerRoomContext) -> Option<FinishedReport> {
+        if !ctx.custom_event_id.is_null() || !(1..=3).contains(&ctx.room_kind) {
+            return None;
+        }
+        let flushed = self.active.take().filter(|s| s.cleared).map(|s| {
+            let (rep, _) = s.finalize(self.last_uptime_ms, self.last_uptime_ms);
+            rep
+        });
+        self.in_run = ctx.snapshot.active != 0;
+        self.fight_index = self.fight_index.saturating_add(1);
+        self.last_finished = None;
+        self.last_diag_key = None;
+        self.last_none_sig = None;
+        self.active = Some(CombatSession::new(
+            self.fight_index,
+            ctx.snapshot.act,
+            ctx.room_kind,
+            ctx.snapshot.node_id,
+            None,
+            self.cached_local_player.as_ref(),
+            &self.cached_teammates,
+        ));
+        flushed
+    }
+
+    fn on_room_clear(&mut self, _ctx: &TowerRoomContext) {
+        self.cached_target = None;
+        self.last_diag_key = None;
+        if let Some(s) = self.active.as_mut() {
+            s.cleared = true;
+        }
+    }
+
+    fn on_damage_hit(&mut self, hit: &TowerHitContext) {
+        if hit.damage <= 0 {
+            return;
+        }
+        let Some(s) = self.active.as_mut() else {
+            return;
+        };
+        if hit.target_is_player != 0 {
+            s.player_taken_damage = s.player_taken_damage.saturating_add(hit.damage as u64);
+            s.player_taken_hits = s.player_taken_hits.saturating_add(1);
+        } else if hit.attacker_is_player != 0 {
+            let dmg = hit.damage as u64;
+            s.player_damage = s.player_damage.saturating_add(dmg);
+            s.player_hits = s.player_hits.saturating_add(1);
+            s.max_player_hit = s.max_player_hit.max(hit.damage);
+            s.local_unmatched_hit_dmg = s.local_unmatched_hit_dmg.saturating_add(dmg);
+            let (sel, name) = self
+                .cached_local_player
+                .clone()
+                .unwrap_or((u32::MAX, "我".to_string()));
+            let idx = s.ensure_local_slot(sel, name);
+            s.players[idx].damage = s.players[idx].damage.saturating_add(dmg);
+            s.players[idx].hits = s.players[idx].hits.saturating_add(1);
+            s.players[idx].max_hit = s.players[idx].max_hit.max(dmg);
+        } else {
+            let dmg = hit.damage as u64;
+            s.other_enemy_damage = s.other_enemy_damage.saturating_add(dmg);
+            s.other_unmatched_hit_dmg = s.other_unmatched_hit_dmg.saturating_add(dmg);
+        }
+    }
+
+    fn on_tick(&mut self, ctx: &TowerTickContext) -> Option<FinishedReport> {
+        self.last_uptime_ms = ctx.uptime_ms;
+        self.in_run = ctx.snapshot.active != 0;
+        let flush_now = match self.active.as_mut() {
+            Some(s) => {
+                if s.start_ms.is_none() {
+                    s.start_ms = Some(ctx.uptime_ms);
+                }
+                if s.cleared {
+                    if s.end_ms.is_none() {
+                        s.end_ms = Some(ctx.uptime_ms);
+                        s.pending_flush_at_ms =
+                            Some(ctx.uptime_ms.saturating_add(CLEAR_FLUSH_GRACE_MS));
+                        false
+                    } else {
+                        s.pending_flush_at_ms
+                            .is_some_and(|flush_at| ctx.uptime_ms >= flush_at)
+                    }
+                } else {
+                    ctx.snapshot.active == 0
+                        || (ctx.snapshot.in_combat == 0 && ctx.snapshot.player_hp <= 0)
+                }
+            }
+            None => false,
+        };
+        if !flush_now {
+            return None;
+        }
+        let mut session = self.active.take()?;
+        if session.cleared {
+            let (rep, sum) = session.finalize(ctx.uptime_ms, ctx.uptime_ms);
+            self.last_finished = Some(sum);
+            return Some(rep);
+        }
+        session.end_ms = Some(ctx.uptime_ms);
+        if session.total_all_damage() > 0 {
+            let (rep, sum) = session.finalize(ctx.uptime_ms, ctx.uptime_ms);
+            self.last_finished = Some(sum);
+            Some(rep)
+        } else {
+            None
+        }
+    }
+
+    fn apply_world_poll(&mut self, poll: LiveWorldPoll) -> Vec<String> {
+        let mut logs = Vec::new();
+        self.hud_visible = poll.hud_visible;
+        if poll.local_player.is_some() {
+            self.cached_local_player = poll.local_player.clone();
+        }
+        self.cached_teammates = poll.teammates.clone();
+
+        if !poll.teammates.is_empty() {
+            let mut roster: Vec<(u32, String)> = Vec::with_capacity(1 + poll.teammates.len());
+            if let Some(local) = &poll.local_player {
+                roster.push(local.clone());
+            }
+            roster.extend(poll.teammates.iter().cloned());
+            if self.last_roster_key != roster {
+                self.last_roster_key = roster.clone();
+                let desc: Vec<String> = roster
+                    .iter()
+                    .map(|(sel, n)| format!("{n}(0x{sel:08x})"))
+                    .collect();
+                logs.push(format!("party_roster players=[{}]", desc.join(", ")));
+            }
+        }
+
+        if let Some(s) = self.active.as_mut() {
+            s.sync_players(poll.local_player.as_ref(), &poll.teammates);
+            let local_sel = poll.local_player.as_ref().map(|(sel, _)| *sel);
+            let mate_sels: Vec<u32> = poll.teammates.iter().map(|(sel, _)| *sel).collect();
+            s.apply_enemy_samples(local_sel, &mate_sels, &poll.summon_selectors, &poll.enemy_samples);
+        }
+
+        if let Some(res) = poll.target {
+            self.last_none_sig = None;
+            self.cached_target = Some(build_target_hud_info(
+                res.name.clone(),
+                res.is_locked,
+                &res.profile,
+            ));
+            let key = (res.selector, res.npc_param_id, res.source_layer);
+            if self.last_diag_key != Some(key) {
+                self.last_diag_key = Some(key);
+                logs.push(format!(
+                    "target_diag layer={} locked_flag={} locked_handle=0x{:08x} boss_slots={} tag_slots={} resolved_sel=0x{:08x} npc_param={} hp={}/{} name=\"{}\" cuts={:?}",
+                    res.source_layer,
+                    poll.locked_flag,
+                    poll.locked_handle_raw,
+                    poll.boss_slots,
+                    poll.tag_slots,
+                    res.selector,
+                    res.npc_param_id,
+                    res.profile.hp,
+                    res.profile.max_hp,
+                    res.name,
+                    res.profile.damage_cuts
+                ));
+            }
+        } else {
+            self.cached_target = None;
+            self.last_diag_key = None;
+            let sig = (
+                poll.world_ok,
+                poll.fe_ok,
+                poll.params_ok,
+                poll.locked_flag,
+                poll.boss_slots,
+                poll.tag_slots,
+                poll.panic_note.clone(),
+            );
+            if self.active.is_some() && self.last_none_sig.as_ref() != Some(&sig) {
+                self.last_none_sig = Some(sig);
+                logs.push(format!(
+                    "target_diag_none world_ok={} fe_ok={} params_ok={} hud_vis={} locked_flag={} locked_handle=0x{:08x} boss_slots={} tag_slots={} enemies={} fe_err={} world_err={} params_err={} panic={}",
+                    poll.world_ok,
+                    poll.fe_ok,
+                    poll.params_ok,
+                    poll.hud_visible,
+                    poll.locked_flag,
+                    poll.locked_handle_raw,
+                    poll.boss_slots,
+                    poll.tag_slots,
+                    poll.enemy_samples.len(),
+                    poll.fe_err.as_deref().unwrap_or("-"),
+                    poll.world_err.as_deref().unwrap_or("-"),
+                    poll.params_err.as_deref().unwrap_or("-"),
+                    poll.panic_note.as_deref().unwrap_or("-")
+                ));
+            }
+        }
+        logs
+    }
+
+    fn build_hud_snapshot(&self, uptime_ms: u64) -> HudSnapshot {
+        if !self.in_run || !self.hud_visible {
+            return HudSnapshot::default();
+        }
+        let target = self.cached_target.clone();
+
+        if let Some(s) = self.active.as_ref() {
+            let now = if s.cleared {
+                s.end_ms.unwrap_or(uptime_ms)
+            } else {
+                uptime_ms
+            };
+            let dur_ms = now.saturating_sub(s.start_ms.unwrap_or(now));
+            let party_rows = s.build_party_rows(now);
+            let coop = party_rows.len() > 1;
+            let total_all = s.total_all_damage();
+            let duration_secs = (dur_ms.max(100) as f64) / 1000.0;
+            let team_dps = (total_all as f64 / duration_secs).round() as u64;
+            let header_label = if coop {
+                format!(
+                    "第{}幕 · {} ({}人联机)",
+                    s.act,
+                    room_kind_label(s.room_kind),
+                    s.players.len()
+                )
+            } else {
+                format!("第{}幕 · {}", s.act, room_kind_label(s.room_kind))
+            };
+            return HudSnapshot {
+                visible: true,
+                in_combat: !s.cleared,
+                header_label,
+                player_damage: if coop { total_all } else { s.player_damage },
+                total_enemy_damage: total_all,
+                other_enemy_damage: s.total_other_damage(),
+                dps: if coop { team_dps } else { s.live_dps(now) },
+                max_hit: s.max_player_hit.max(0) as u64,
+                hits: s.player_hits,
+                duration_ms: dur_ms,
+                party_rows,
+                target,
+            };
+        }
+
+        if let Some(last) = self.last_finished.as_ref()
+            && (target.is_some()
+                || uptime_ms.saturating_sub(last.finished_at_ms) < POST_COMBAT_HUD_MS)
+        {
+            return HudSnapshot {
+                visible: true,
+                in_combat: false,
+                header_label: last.header_label.clone(),
+                player_damage: if last.party_rows.len() > 1 {
+                    last.total_enemy_damage
+                } else {
+                    last.player_damage
+                },
+                total_enemy_damage: last.total_enemy_damage,
+                other_enemy_damage: last.other_enemy_damage,
+                dps: last.dps,
+                max_hit: last.max_hit,
+                hits: last.hits,
+                duration_ms: last.duration_ms,
+                party_rows: last.party_rows.clone(),
+                target,
+            };
+        }
+
+        if let Some(t) = target {
+            return HudSnapshot {
+                visible: true,
+                in_combat: false,
+                header_label: "目标侦测".to_string(),
+                target: Some(t),
+                ..Default::default()
+            };
+        }
+
+        HudSnapshot::default()
+    }
+}
+
+fn build_target_hud_info(
+    name: String,
+    is_locked: bool,
+    profile: &EnemyResistProfile,
+) -> TargetHudInfo {
+    let valid: Vec<(usize, f32)> = profile
+        .damage_cuts
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(_, r)| r.is_finite() && *r > 0.0 && *r <= 5.0)
+        .collect();
+
+    let mut weak_tags: Vec<(String, u8)> = Vec::new();
+    let mut weak_is_true_vuln = false;
+    let mut balanced_text = None;
+    let mut resist_tags: Vec<String> = Vec::new();
+
+    if !valid.is_empty() {
+        let mut weak: Vec<(usize, f32)> =
+            valid.iter().copied().filter(|(_, r)| *r >= 1.05).collect();
+        weak.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        if !weak.is_empty() {
+            weak_is_true_vuln = true;
+            weak_tags = weak
+                .into_iter()
+                .take(3)
+                .map(|(i, r)| {
+                    let bonus = ((r - 1.0) * 100.0).round() as i32;
+                    (format!("{} +{bonus}%", DAMAGE_TYPE_LABELS[i]), i as u8)
+                })
+                .collect();
+        } else {
+            let max_rate = valid
+                .iter()
+                .map(|(_, r)| *r)
+                .fold(f32::NEG_INFINITY, f32::max);
+            let min_rate = valid.iter().map(|(_, r)| *r).fold(f32::INFINITY, f32::min);
+            if max_rate - min_rate <= 0.03 {
+                let neg = ((1.0 - max_rate) * 100.0).round() as i32;
+                balanced_text = Some(format!("全属性均衡 (减伤 {neg}%)"));
+            } else {
+                let mut best: Vec<(usize, f32)> = valid
+                    .iter()
+                    .copied()
+                    .filter(|(_, r)| max_rate - *r <= 0.0501)
+                    .collect();
+                best.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                weak_tags = best
+                    .into_iter()
+                    .take(3)
+                    .map(|(i, r)| {
+                        let label = if r > 1.005 {
+                            let bonus = ((r - 1.0) * 100.0).round() as i32;
+                            format!("{} +{bonus}%", DAMAGE_TYPE_LABELS[i])
+                        } else {
+                            let neg = ((1.0 - r) * 100.0).round() as i32;
+                            format!("{} {neg}%", DAMAGE_TYPE_LABELS[i])
+                        };
+                        (label, i as u8)
+                    })
+                    .collect();
+            }
+        }
+
+        let mut high_res: Vec<(usize, f32)> =
+            valid.iter().copied().filter(|(_, r)| *r <= 0.6501).collect();
+        high_res.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        resist_tags = high_res
+            .into_iter()
+            .take(3)
+            .map(|(i, r)| {
+                let neg = ((1.0 - r) * 100.0).round() as i32;
+                format!("{} {neg}%", DAMAGE_TYPE_LABELS[i])
+            })
+            .collect();
+    }
+
+    let mut vulnerable: Vec<(usize, u16)> = Vec::new();
+    let mut immune: Vec<usize> = Vec::new();
+    for (idx, &(raw, has_imm_sp)) in profile.status_resists.iter().enumerate() {
+        if raw == 0 || raw >= 999 || has_imm_sp {
+            immune.push(idx);
+        } else if raw <= 450 {
+            vulnerable.push((idx, raw));
+        }
+    }
+    vulnerable.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+
+    let status_vuln = vulnerable
+        .into_iter()
+        .take(3)
+        .map(|(idx, _)| (STATUS_LABELS[idx].to_string(), idx as u8))
+        .collect();
+    let status_immune = immune
+        .into_iter()
+        .map(|idx| STATUS_LABELS[idx].to_string())
+        .collect();
+
+    TargetHudInfo {
+        name,
+        is_locked,
+        hp: profile.hp,
+        max_hp: profile.max_hp,
+        weak_tags,
+        weak_is_true_vuln,
+        balanced_text,
+        resist_tags,
+        status_vuln,
+        status_immune,
+    }
+}
+
+fn safe_read_dl_string<T: eldenring::dltx::DLStringKind>(dl: &DLString<T>) -> Option<String> {
+    catch_unwind(AssertUnwindSafe(|| {
+        let s = dl.to_string().ok()?;
+        let trimmed = s.trim();
+        (!trimmed.is_empty() && !trimmed.starts_with('?')).then(|| trimmed.to_string())
+    }))
+    .ok()
+    .flatten()
+}
+
+fn safe_read_menu_string(ms: &MenuString) -> Option<String> {
+    catch_unwind(AssertUnwindSafe(|| {
+        if let Some(s) = safe_read_dl_string(&ms.allocated_string) {
+            return Some(s);
+        }
+        let ptr = ms.static_string;
+        if ptr.is_null() || (ptr as usize) <= 0x10000 {
+            return None;
+        }
+        let mut len = 0usize;
+        while len < 128 {
+            let ch = unsafe { *ptr.add(len) };
+            if ch == 0 {
+                break;
+            }
+            len += 1;
+        }
+        if len == 0 {
+            return None;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+        let s = String::from_utf16_lossy(slice);
+        let trimmed = s.trim();
+        (!trimmed.is_empty() && !trimmed.starts_with('?')).then(|| trimmed.to_string())
+    }))
+    .ok()
+    .flatten()
+}
+
+fn safe_read_player_game_name(player: &PlayerIns) -> Option<String> {
+    catch_unwind(AssertUnwindSafe(|| {
+        let pgd_ptr = player.player_game_data.as_ptr();
+        if pgd_ptr.is_null() || (pgd_ptr as usize) <= 0x10000 {
+            return None;
+        }
+        let name_offset = offset_of!(PlayerGameData, chr_type) + 4;
+        let arr = unsafe { &*((pgd_ptr as *const u8).add(name_offset) as *const [u16; 17]) };
+        let len = arr.iter().position(|&c| c == 0).unwrap_or(arr.len());
+        if len == 0 {
+            return None;
+        }
+        let s = String::from_utf16_lossy(&arr[..len]);
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    }))
+    .ok()
+    .flatten()
+}
+
+fn is_live_enemy(player_handle: FieldInsHandle, chr: &ChrIns) -> bool {
+    chr.field_ins_handle != player_handle
+        && chr.npc_id != 1000
+        && chr.modules.data.hp > 0
+        && chr.modules.data.max_hp > 1
+        && !chr.chr_flags1c5.death_flag()
+        && chr.npc_param_id > 0
+}
+
+fn dist_sq_pts(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx = a[0] - b[0];
+    let dy = a[1] - b[1];
+    let dz = a[2] - b[2];
+    dx * dx + dy * dy + dz * dz
+}
+
+fn dist_sq_havok(chr: &ChrIns, pos: [f32; 3]) -> f32 {
+    let q = chr.modules.physics.position;
+    dist_sq_pts([q.0, q.1, q.2], pos)
+}
+
+fn infer_guest_attacker(
+    enemy_pos: [f32; 3],
+    local_sel: u32,
+    player_pos: [f32; 3],
+    teammates: &[(u32, [f32; 3])],
+    summons: &[[f32; 3]],
+    bullets: &[([f32; 3], u32)],
+) -> Option<u32> {
+    let mut closest_bullet: Option<(u32, f32)> = None;
+    for &(bpos, owner) in bullets {
+        let d2 = dist_sq_pts(bpos, enemy_pos);
+        if d2 <= 36.0 && closest_bullet.is_none_or(|(_, bd)| d2 < bd) {
+            closest_bullet = Some((owner, d2));
+        }
+    }
+    if let Some((owner, _)) = closest_bullet {
+        if owner == local_sel {
+            return None;
+        }
+        if teammates.iter().any(|(sel, _)| *sel == owner) {
+            return Some(owner);
+        }
+        return None;
+    }
+
+    let local_d2 = dist_sq_pts(player_pos, enemy_pos);
+    let summon_d2 = summons
+        .iter()
+        .map(|s| dist_sq_pts(*s, enemy_pos))
+        .fold(f32::INFINITY, f32::min);
+    let mut best_mate: Option<(u32, f32)> = None;
+    for &(sel, pos) in teammates {
+        let d2 = dist_sq_pts(pos, enemy_pos);
+        if best_mate.is_none_or(|(_, bd)| d2 < bd) {
+            best_mate = Some((sel, d2));
+        }
+    }
+    best_mate.and_then(|(sel, d2)| (d2 <= 64.0 && d2 < local_d2 && d2 < summon_d2).then_some(sel))
+}
+
+fn extract_profile(chr: &ChrIns, params: &SoloParamRepository) -> Option<EnemyResistProfile> {
+    let npc = params.get::<NpcParam>(chr.npc_param_id as u32)?;
+    let mut immune_flags = [false; 5];
+    for entry in chr.special_effect.entries() {
+        for (idx, &sp_id) in STATUS_IMMUNITY_SPEFFECTS.iter().enumerate() {
+            if entry.param_id == sp_id {
+                immune_flags[idx] = true;
+            }
+        }
+    }
+    Some(EnemyResistProfile {
+        hp: chr.modules.data.hp,
+        max_hp: chr.modules.data.max_hp,
+        damage_cuts: [
+            npc.neutral_damage_cut_rate(),
+            npc.slash_damage_cut_rate(),
+            npc.blow_damage_cut_rate(),
+            npc.thrust_damage_cut_rate(),
+            npc.magic_damage_cut_rate(),
+            npc.fire_damage_cut_rate(),
+            npc.thunder_damage_cut_rate(),
+            npc.dark_damage_cut_rate(),
+        ],
+        status_resists: [
+            (npc.resist_blood(), immune_flags[0]),
+            (npc.resist_freeze(), immune_flags[1]),
+            (npc.resist_desease(), immune_flags[2]),
+            (npc.resist_poison(), immune_flags[3]),
+            (npc.resist_sleep(), immune_flags[4]),
+        ],
+    })
+}
+
+/// 直接通过 `WorldChrMan::chr_sets` 槽位索引与遍历解析 `FieldInsHandle` 对应的 `ChrIns`，
+/// 避免调用 `eldenring` crate 中的 `as_subclass::<ChrIns>()` -> `rva::get()`，从而在 2.6.x/2.7.2.0 等版本上零 RVA 依赖、不触发 panic。
+fn lookup_chr_by_handle<'a>(world: &'a WorldChrMan, handle: &FieldInsHandle) -> Option<&'a ChrIns> {
+    if handle.is_empty() {
+        return None;
+    }
+    let container = handle.selector.container() as usize;
+    let index = handle.selector.index() as usize;
+    let chr_set = world.chr_sets.get(container)?.as_ref()?;
+    if index < chr_set.capacity as usize {
+        let entry = unsafe { chr_set.entries.add(index).as_ref() };
+        if let Some(ptr) = entry.chr_ins {
+            let chr = unsafe { ptr.as_ref() };
+            if chr.field_ins_handle == *handle {
+                return Some(chr);
+            }
+        }
+    }
+    chr_set
+        .characters()
+        .find(|chr| chr.field_ins_handle == *handle)
+        .map(|chr| &*chr)
+}
+
+fn read_live_world(allow_proximity_fallback: bool) -> LiveWorldPoll {
+    let mut poll = LiveWorldPoll::default();
+
+    let fe_opt = match catch_unwind(AssertUnwindSafe(|| unsafe { CSFeManImp::instance() })) {
+        Ok(Ok(fe)) => {
+            poll.fe_ok = true;
+            poll.hud_visible = fe.hud_state != CSFeManHudState::HideAll;
+            Some(fe)
+        }
+        Ok(Err(e)) => {
+            poll.fe_err = Some(e.to_string());
+            None
+        }
+        Err(_) => {
+            poll.fe_err = Some("panic".into());
+            None
+        }
+    };
+
+    let world = match catch_unwind(AssertUnwindSafe(|| unsafe { WorldChrMan::instance() })) {
+        Ok(Ok(w)) => {
+            poll.world_ok = true;
+            w
+        }
+        Ok(Err(e)) => {
+            poll.world_err = Some(e.to_string());
+            return poll;
+        }
+        Err(_) => {
+            poll.world_err = Some("panic".into());
+            return poll;
+        }
+    };
+
+    let mut boss_handles: Vec<(FieldInsHandle, String)> = Vec::new();
+    let mut tag_handles: Vec<(FieldInsHandle, f32)> = Vec::new();
+    let mut friend_names: HashMap<u32, String> = HashMap::new();
+    let mut enemy_tag_names: HashMap<u32, String> = HashMap::new();
+
+    if let Some(fe) = fe_opt {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            for entry in &fe.friendly_chr_tag_displays {
+                if !entry.field_ins_handle.is_empty()
+                    && let Some(n) = safe_read_dl_string(&entry.name_string)
+                {
+                    friend_names.insert(entry.field_ins_handle.selector.0, n);
+                }
+            }
+            for tag in &fe.frontend_values.enemy_chr_tag_data {
+                if !tag.field_ins_handle.is_empty()
+                    && let Some(n) = safe_read_menu_string(&tag.chr_name)
+                {
+                    enemy_tag_names.insert(tag.field_ins_handle.selector.0, n);
+                }
+            }
+            for (slot, entry) in fe.boss_health_displays.iter().enumerate() {
+                if !entry.field_ins_handle.is_empty() && entry.fmg_id >= 0 {
+                    let boss_name = fe
+                        .frontend_values
+                        .boss_list_tag_data
+                        .iter()
+                        .find(|tag| {
+                            !tag.field_ins_handle.is_empty()
+                                && tag.field_ins_handle == entry.field_ins_handle
+                        })
+                        .and_then(|tag| safe_read_menu_string(&tag.chr_name))
+                        .or_else(|| {
+                            fe.frontend_values
+                                .boss_list_tag_data
+                                .get(slot)
+                                .and_then(|tag| safe_read_menu_string(&tag.chr_name))
+                        })
+                        .unwrap_or_else(|| "Boss".to_string());
+                    boss_handles.push((entry.field_ins_handle, boss_name));
+                }
+            }
+            for tag in &fe.enemy_chr_tag_displays {
+                if tag.is_visible && !tag.field_ins_handle.is_empty() {
+                    tag_handles.push((tag.field_ins_handle, tag.last_update_time_delta));
+                }
+            }
+        }));
+    }
+    poll.boss_slots = boss_handles.len();
+    poll.tag_slots = tag_handles.len();
+
+    let Some(player) = world.main_player.as_ref() else {
+        poll.panic_note = Some("no_main_player".into());
+        return poll;
+    };
+    let player_handle = player.chr_ins.field_ins_handle;
+    let player_pos = {
+        let p = player.chr_ins.modules.physics.position;
+        [p.0, p.1, p.2]
+    };
+    let local_sel = player_handle.selector.0;
+    let local_name = friend_names
+        .get(&local_sel)
+        .cloned()
+        .or_else(|| safe_read_player_game_name(player))
+        .unwrap_or_else(|| "我".to_string());
+    poll.local_player = Some((local_sel, local_name));
+
+    let mut ally_selectors: HashSet<u32> = HashSet::new();
+    ally_selectors.insert(local_sel);
+    let mut teammate_positions: Vec<(u32, [f32; 3])> = Vec::new();
+    let mut summon_positions: Vec<[f32; 3]> = Vec::new();
+
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        for mate in world.player_chr_set.characters() {
+            if mate.chr_ins.field_ins_handle.is_empty() {
+                continue;
+            }
+            let sel = mate.chr_ins.field_ins_handle.selector.0;
+            if sel == local_sel || !ally_selectors.insert(sel) {
+                continue;
+            }
+            if mate.chr_ins.modules.data.hp > 0 && !mate.chr_ins.chr_flags1c5.death_flag() {
+                let q = mate.chr_ins.modules.physics.position;
+                teammate_positions.push((sel, [q.0, q.1, q.2]));
+            }
+            let name = friend_names
+                .get(&sel)
+                .cloned()
+                .or_else(|| safe_read_player_game_name(mate))
+                .unwrap_or_else(|| format!("队友{}", poll.teammates.len() + 1));
+            poll.teammates.push((sel, name));
+        }
+
+        for summon in world.summon_buddy_chr_set.characters() {
+            if !summon.field_ins_handle.is_empty() {
+                let sel = summon.field_ins_handle.selector.0;
+                ally_selectors.insert(sel);
+                poll.summon_selectors.push(sel);
+                if summon.modules.data.hp > 0 && !summon.chr_flags1c5.death_flag() {
+                    let q = summon.modules.physics.position;
+                    summon_positions.push([q.0, q.1, q.2]);
+                }
+            }
+        }
+    }));
+
+    let mut coop_bullets: Vec<([f32; 3], u32)> = Vec::new();
+    if !teammate_positions.is_empty() {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            if let Ok(manager) = unsafe { CSBulletManager::instance() } {
+                for bullet in manager.bullets() {
+                    let owner = bullet.targeting_owner.owner_chr_handle.selector.0;
+                    if ally_selectors.contains(&owner) {
+                        let q = bullet.physics.position;
+                        coop_bullets.push(([q.0, q.1, q.2], owner));
+                    }
+                }
+            }
+        }));
+    }
+
+    // Collect enemy HP + last_hit_by snapshots (+ Guest 3-4p fallback attribution)
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let mut seen_enemies = HashSet::new();
+        let make_sample = |chr: &ChrIns| -> EnemySample {
+            let last_hit_by = chr.last_hit_by.selector.0;
+            let fallback_attacker = if last_hit_by == u32::MAX && !teammate_positions.is_empty() {
+                let q = chr.modules.physics.position;
+                infer_guest_attacker(
+                    [q.0, q.1, q.2],
+                    local_sel,
+                    player_pos,
+                    &teammate_positions,
+                    &summon_positions,
+                    &coop_bullets,
+                )
+            } else {
+                None
+            };
+            EnemySample {
+                selector: chr.field_ins_handle.selector.0,
+                hp: chr.modules.data.hp.max(0),
+                last_hit_by,
+                fallback_attacker,
+            }
+        };
+
+        for (bh, _) in &boss_handles {
+            if let Some(chr) = lookup_chr_by_handle(world, bh) {
+                let sel = chr.field_ins_handle.selector.0;
+                if !ally_selectors.contains(&sel)
+                    && chr.npc_param_id > 0
+                    && chr.modules.data.max_hp > 1
+                    && seen_enemies.insert(sel)
+                {
+                    poll.enemy_samples.push(make_sample(chr));
+                }
+            }
+        }
+        for chr in world.chr_sets.iter().flatten().flat_map(|s| s.characters()) {
+            let sel = chr.field_ins_handle.selector.0;
+            if chr.field_ins_handle.is_empty()
+                || ally_selectors.contains(&sel)
+                || chr.npc_id == 1000
+                || chr.npc_param_id <= 0
+                || chr.modules.data.max_hp <= 1
+                || chr.team_type == 0
+                || dist_sq_havok(chr, player_pos) > 22_500.0
+                || !seen_enemies.insert(sel)
+            {
+                continue;
+            }
+            poll.enemy_samples.push(make_sample(chr));
+        }
+    }));
+
+    // Resolve target weakness profile (5 RVA-free layers)
+    let locked_handle = player.locked_on_enemy;
+    poll.locked_flag = player.chr_ins.is_locked_on;
+    poll.locked_handle_raw = locked_handle.selector.0;
+
+    let boss_name_for = |h: FieldInsHandle| -> Option<&str> {
+        boss_handles
+            .iter()
+            .find(|(bh, _)| *bh == h)
+            .map(|(_, n)| n.as_str())
+    };
+
+    let mut chosen: Option<(&ChrIns, bool, u8)> = None;
+    let resolve_res = catch_unwind(AssertUnwindSafe(|| {
+        // Layer 1: direct PlayerIns::locked_on_enemy
+        if !locked_handle.is_empty()
+            && locked_handle.selector.field_ins_type() == Some(FieldInsType::Chr)
+            && locked_handle != player_handle
+            && !ally_selectors.contains(&locked_handle.selector.0)
+            && let Some(chr) = lookup_chr_by_handle(world, &locked_handle)
+            && is_live_enemy(player_handle, chr)
+        {
+            chosen = Some((chr, true, 1));
+        }
+
+        // Layer 2a: player.chr_ins.is_locked_on -> closest enemy to lock_on_target_position
+        if chosen.is_none() && player.chr_ins.is_locked_on {
+            let lpos = {
+                let p = player.chr_ins.lock_on_target_position;
+                [p.0, p.1, p.2]
+            };
+            let mut best: Option<(&ChrIns, f32)> = None;
+            let consider = |chr: &'static ChrIns, best: &mut Option<(&'static ChrIns, f32)>| {
+                if ally_selectors.contains(&chr.field_ins_handle.selector.0)
+                    || !is_live_enemy(player_handle, chr)
+                {
+                    return;
+                }
+                let d2 = dist_sq_havok(chr, lpos);
+                if d2 <= 625.0 && best.is_none_or(|(_, bd)| d2 < bd) {
+                    *best = Some((chr, d2));
+                }
+            };
+            for (bh, _) in &boss_handles {
+                if let Some(chr) = lookup_chr_by_handle(world, bh) {
+                    consider(chr, &mut best);
+                }
+            }
+            for &(th, _) in &tag_handles {
+                if let Some(chr) = lookup_chr_by_handle(world, &th) {
+                    consider(chr, &mut best);
+                }
+            }
+            if best.is_none() {
+                for chr in world.chr_sets.iter().flatten().flat_map(|s| s.characters()) {
+                    if chr.team_type != 0 {
+                        consider(chr, &mut best);
+                    }
+                }
+            }
+            if let Some((chr, _)) = best {
+                chosen = Some((chr, true, 2));
+            }
+        }
+
+        // Layer 2b: any live enemy flagged as chr.is_locked_on
+        if chosen.is_none() {
+            let mut best: Option<(&ChrIns, f32)> = None;
+            let consider = |chr: &'static ChrIns, best: &mut Option<(&'static ChrIns, f32)>| {
+                if !chr.is_locked_on
+                    || ally_selectors.contains(&chr.field_ins_handle.selector.0)
+                    || !is_live_enemy(player_handle, chr)
+                {
+                    return;
+                }
+                let d2 = dist_sq_havok(chr, player_pos);
+                if best.is_none_or(|(_, bd)| d2 < bd) {
+                    *best = Some((chr, d2));
+                }
+            };
+            for (bh, _) in &boss_handles {
+                if let Some(chr) = lookup_chr_by_handle(world, bh) {
+                    consider(chr, &mut best);
+                }
+            }
+            for &(th, _) in &tag_handles {
+                if let Some(chr) = lookup_chr_by_handle(world, &th) {
+                    consider(chr, &mut best);
+                }
+            }
+            if best.is_none() {
+                for chr in world.chr_sets.iter().flatten().flat_map(|s| s.characters()) {
+                    if chr.team_type != 0 && dist_sq_havok(chr, player_pos) <= 3_600.0 {
+                        consider(chr, &mut best);
+                    }
+                }
+            }
+            if let Some((chr, _)) = best {
+                chosen = Some((chr, true, 2));
+            }
+        }
+
+        // Layer 3: active enemy tag display
+        if chosen.is_none() {
+            tag_handles.sort_by(|a, b| a.1.total_cmp(&b.1));
+            for (th, _) in &tag_handles {
+                if !ally_selectors.contains(&th.selector.0)
+                    && let Some(chr) = lookup_chr_by_handle(world, th)
+                    && is_live_enemy(player_handle, chr)
+                {
+                    let locked = chr.is_locked_on || player.chr_ins.is_locked_on;
+                    chosen = Some((chr, locked, 3));
+                    break;
+                }
+            }
+        }
+
+        // Layer 4: active Boss health display fallback
+        if chosen.is_none() {
+            let mut best: Option<(&ChrIns, f32)> = None;
+            for (bh, _) in &boss_handles {
+                if !ally_selectors.contains(&bh.selector.0)
+                    && let Some(chr) = lookup_chr_by_handle(world, bh)
+                    && is_live_enemy(player_handle, chr)
+                {
+                    let d2 = dist_sq_havok(chr, player_pos);
+                    if best.is_none_or(|(_, bd)| d2 < bd) {
+                        best = Some((chr, d2));
+                    }
+                }
+            }
+            if let Some((chr, _)) = best {
+                let locked = chr.is_locked_on || player.chr_ins.is_locked_on;
+                chosen = Some((chr, locked, 4));
+            }
+        }
+
+        // Layer 5: nearest live enemy within 25m during active combat when no boss/tag handle matched
+        if chosen.is_none() && allow_proximity_fallback && boss_handles.is_empty() {
+            let mut best: Option<(&ChrIns, f32)> = None;
+            for chr in world.chr_sets.iter().flatten().flat_map(|s| s.characters()) {
+                if chr.team_type == 0
+                    || ally_selectors.contains(&chr.field_ins_handle.selector.0)
+                    || !is_live_enemy(player_handle, chr)
+                {
+                    continue;
+                }
+                let d2 = dist_sq_havok(chr, player_pos);
+                if d2 <= 625.0 && best.is_none_or(|(_, bd)| d2 < bd) {
+                    best = Some((chr, d2));
+                }
+            }
+            if let Some((chr, _)) = best {
+                chosen = Some((chr, false, 5));
+            }
+        }
+    }));
+    if resolve_res.is_err() && poll.panic_note.is_none() {
+        poll.panic_note = Some("resolve_target_panic".into());
+    }
+
+    let Some((chr, is_locked, source_layer)) = chosen else {
+        return poll;
+    };
+
+    let params = match catch_unwind(AssertUnwindSafe(|| unsafe { SoloParamRepository::instance() })) {
+        Ok(Ok(p)) => {
+            poll.params_ok = true;
+            p
+        }
+        Ok(Err(e)) => {
+            poll.params_err = Some(e.to_string());
+            return poll;
+        }
+        Err(_) => {
+            poll.params_err = Some("panic".into());
+            return poll;
+        }
+    };
+
+    let Some(profile) = catch_unwind(AssertUnwindSafe(|| extract_profile(chr, params)))
+        .ok()
+        .flatten()
+    else {
+        if poll.panic_note.is_none() {
+            poll.panic_note = Some(format!("missing_npc_param_{}", chr.npc_param_id));
+        }
+        return poll;
+    };
+
+    let name = boss_name_for(chr.field_ins_handle)
+        .map(str::to_string)
+        .or_else(|| enemy_tag_names.get(&chr.field_ins_handle.selector.0).cloned())
+        .unwrap_or_else(|| {
+            if is_locked {
+                "锁定目标".to_string()
+            } else {
+                "当前目标".to_string()
+            }
+        });
+
+    poll.target = Some(ResolvedTarget {
+        selector: chr.field_ins_handle.selector.0,
+        npc_param_id: chr.npc_param_id,
+        name,
+        is_locked,
+        source_layer,
+        profile,
+    });
+    poll
+}
+
+fn room_kind_label(kind: u8) -> &'static str {
+    match kind {
+        1 => "小怪",
+        2 => "精英",
+        3 => "Boss",
+        _ => "战斗",
+    }
+}
+
+fn format_thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let len = digits.len();
+    let mut out = String::with_capacity(len + len / 3);
+    for (idx, ch) in digits.chars().enumerate() {
+        if idx > 0 && (len - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn format_duration(ms: u64) -> String {
+    let secs = (ms as f64) / 1000.0;
+    if ms < 60_000 {
+        format!("{secs:.1}s")
+    } else {
+        let mins = ms / 60_000;
+        let rem_secs = ((ms % 60_000) as f64) / 1000.0;
+        format!("{mins}m{rem_secs:04.1}s")
+    }
+}
+
+fn meter() -> &'static Mutex<MeterState> {
+    METER.get_or_init(|| Mutex::new(MeterState::default()))
+}
+
+fn api_ref() -> Option<&'static TowerPluginApiV1> {
+    let ptr = HOST_API.load(Ordering::Acquire) as *const TowerPluginApiV1;
+    unsafe { ptr.as_ref() }
+}
+
+pub(crate) fn emit_log(line: String) {
+    let Some(api) = api_ref() else { return };
+    let handle = MOD_HANDLE.load(Ordering::Acquire);
+    if handle >= 0
+        && let Ok(log_c) = CString::new(line)
+    {
+        (api.log_message)(handle, log_c.as_ptr());
+    }
+}
+
+fn emit_report(report: FinishedReport) {
+    emit_log(report.log_line);
+    let Some(api) = api_ref() else { return };
+    if let Ok(banner_c) = CString::new(report.banner) {
+        let _ = (api.show_notice)(banner_c.as_ptr(), NOTICE_DURATION_MS);
+    }
+}
+
+extern "C" fn hook_on_run_start(ctx: *const TowerRunContext) {
+    if ctx.is_null() {
+        return;
+    }
+    let (report, hud) = catch_unwind(AssertUnwindSafe(|| {
+        let Ok(mut m) = meter().lock() else {
+            return (None, HudSnapshot::default());
+        };
+        let report = m.on_run_start();
+        let hud = m.build_hud_snapshot(m.last_uptime_ms);
+        (report, hud)
+    }))
+    .unwrap_or((None, HudSnapshot::default()));
+    overlay::update(hud);
+    if let Some(r) = report {
+        emit_report(r);
+    }
+}
+
+extern "C" fn hook_on_room_enter(ctx: *const TowerRoomContext) {
+    let Some(ctx) = (unsafe { ctx.as_ref() }) else {
+        return;
+    };
+    let (report, hud) = catch_unwind(AssertUnwindSafe(|| {
+        let Ok(mut m) = meter().lock() else {
+            return (None, HudSnapshot::default());
+        };
+        let report = m.on_room_enter(ctx);
+        let hud = m.build_hud_snapshot(m.last_uptime_ms);
+        (report, hud)
+    }))
+    .unwrap_or((None, HudSnapshot::default()));
+    overlay::update(hud);
+    if let Some(r) = report {
+        emit_report(r);
+    }
+}
+
+extern "C" fn hook_on_room_clear(ctx: *const TowerRoomContext) {
+    let Some(ctx) = (unsafe { ctx.as_ref() }) else {
+        return;
+    };
+    let hud = catch_unwind(AssertUnwindSafe(|| {
+        let Ok(mut m) = meter().lock() else {
+            return HudSnapshot::default();
+        };
+        m.on_room_clear(ctx);
+        m.build_hud_snapshot(m.last_uptime_ms)
+    }))
+    .unwrap_or_default();
+    overlay::update(hud);
+}
+
+extern "C" fn hook_on_damage_hit(ctx: *const TowerHitContext) {
+    let Some(ctx) = (unsafe { ctx.as_ref() }) else {
+        return;
+    };
+    let hud = catch_unwind(AssertUnwindSafe(|| {
+        let Ok(mut m) = meter().lock() else {
+            return HudSnapshot::default();
+        };
+        m.on_damage_hit(ctx);
+        m.build_hud_snapshot(m.last_uptime_ms)
+    }))
+    .unwrap_or_default();
+    overlay::update(hud);
+}
+
+extern "C" fn hook_on_tick(ctx: *const TowerTickContext) {
+    let Some(ctx) = (unsafe { ctx.as_ref() }) else {
+        return;
+    };
+    let (fight_report, should_poll_hud, allow_proximity, immediate_hud) =
+        catch_unwind(AssertUnwindSafe(|| {
+            let Ok(mut m) = meter().lock() else {
+                return (None, false, false, None);
+            };
+            let fight_report = m.on_tick(ctx);
+            if ctx.snapshot.active == 0 {
+                m.cached_target = None;
+                return (fight_report, false, false, Some(HudSnapshot::default()));
+            }
+            let in_active_combat = m.active.as_ref().is_some_and(|s| !s.cleared);
+            let interval = if in_active_combat {
+                COMBAT_POLL_INTERVAL_MS
+            } else {
+                IDLE_POLL_INTERVAL_MS
+            };
+            let should_poll = fight_report.is_some()
+                || ctx.uptime_ms.saturating_sub(m.last_hud_poll_ms) >= interval;
+            if should_poll {
+                m.last_hud_poll_ms = ctx.uptime_ms;
+            }
+            let immediate = (!should_poll).then(|| m.build_hud_snapshot(ctx.uptime_ms));
+            (fight_report, should_poll, in_active_combat, immediate)
+        }))
+        .unwrap_or((None, false, false, None));
+
+    if let Some(hud) = immediate_hud {
+        overlay::update(hud);
+    }
+
+    if should_poll_hud {
+        let poll = read_live_world(allow_proximity);
+        let (hud, logs) = catch_unwind(AssertUnwindSafe(|| {
+            let Ok(mut m) = meter().lock() else {
+                return (HudSnapshot::default(), Vec::new());
+            };
+            let logs = m.apply_world_poll(poll);
+            let hud = m.build_hud_snapshot(ctx.uptime_ms);
+            (hud, logs)
+        }))
+        .unwrap_or((HudSnapshot::default(), Vec::new()));
+        overlay::update(hud);
+        for line in logs {
+            emit_log(line);
+        }
+    }
+
+    if let Some(r) = fight_report {
+        emit_report(r);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32 {
+    let Some(api_ref) = (unsafe { api.as_ref() }) else {
+        return TOWER_ERR_INVALID_ARG;
+    };
+    if api_ref.api_version != API_VERSION
+        || (api_ref.struct_size as usize) < std::mem::size_of::<TowerPluginApiV1>()
+    {
+        return TOWER_ERR_INVALID_ARG;
+    }
+
+    let desc = TowerModDesc {
+        id: c"community.combat_damage".as_ptr(),
+        version: c"1.3.2".as_ptr(),
+        name: c"弱点侦测 & 伤害统计 / Weakness & DPS Meter".as_ptr(),
+        author: c"Community".as_ptr(),
+        scope: SCOPE_CLIENT_ONLY,
+    };
+    let handle = (api_ref.register_mod)(&desc);
+    if handle < 0 {
+        return handle;
+    }
+
+    HOST_API.store(api as usize, Ordering::Release);
+    MOD_HANDLE.store(handle, Ordering::Release);
+
+    let hooks = TowerHooksV1 {
+        on_tick: Some(hook_on_tick),
+        on_run_start: Some(hook_on_run_start),
+        on_room_enter: Some(hook_on_room_enter),
+        on_room_clear: Some(hook_on_room_clear),
+        on_damage_hit: Some(hook_on_damage_hit),
+        on_player_dodge: None,
+    };
+    let rc = (api_ref.register_hooks)(handle, &hooks);
+    if rc < 0 {
+        return rc;
+    }
+
+    overlay::start();
+
+    (api_ref.log_message)(
+        handle,
+        c"loaded v1.3.2 (Seamless Co-op Host reconciliation + Guest 3-4p attribution + RVA-free ER 2.7.2.0)"
+            .as_ptr(),
+    );
+    TOWER_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snap(active: u8, in_combat: u8, act: u8, node_id: u32, player_hp: i32) -> TowerRunSnapshot {
+        TowerRunSnapshot {
+            active,
+            in_combat,
+            act,
+            base_class_index: 0,
+            node_id,
+            seed: 42,
+            player_hp,
+            player_max_hp: 1000,
+            player_fp: 200,
+            player_max_fp: 200,
+        }
+    }
+
+    fn room_ctx(act: u8, node_id: u32, room_kind: u8, cleared: u8) -> TowerRoomContext {
+        TowerRoomContext {
+            snapshot: snap(1, 1 - cleared, act, node_id, 1000),
+            room_kind,
+            cleared,
+            custom_event_id: std::ptr::null(),
+        }
+    }
+
+    fn tick_ctx(uptime_ms: u64, active: u8, in_combat: u8, player_hp: i32) -> TowerTickContext {
+        TowerTickContext {
+            snapshot: snap(active, in_combat, 1, 5, player_hp),
+            uptime_ms,
+        }
+    }
+
+    #[test]
+    fn player_game_data_character_name_offset_is_exact() {
+        assert_eq!(
+            offset_of!(PlayerGameData, gender),
+            offset_of!(PlayerGameData, chr_type) + 4 + 34
+        );
+    }
+
+    #[test]
+    fn same_frame_killing_blow_after_room_clear_is_counted() {
+        let mut meter = MeterState::default();
+        assert!(meter.on_room_enter(&room_ctx(1, 5, 3, 0)).is_none());
+        assert!(meter.on_tick(&tick_ctx(1_000, 1, 1, 1000)).is_none());
+
+        meter.on_damage_hit(&TowerHitContext {
+            target_is_player: 0,
+            attacker_is_player: 1,
+            damage: 16_270,
+            hp_before: 18_420,
+        });
+
+        meter.on_room_clear(&room_ctx(1, 5, 3, 1));
+        meter.on_damage_hit(&TowerHitContext {
+            target_is_player: 0,
+            attacker_is_player: 1,
+            damage: 2_150,
+            hp_before: 2_150,
+        });
+
+        assert!(meter.on_tick(&tick_ctx(45_700, 1, 0, 1000)).is_none());
+        assert!(meter.on_tick(&tick_ctx(45_800, 1, 0, 1000)).is_none());
+        let report = meter
+            .on_tick(&tick_ctx(45_820, 1, 0, 1000))
+            .expect("should flush after grace window");
+
+        assert_eq!(
+            report.banner,
+            "第1幕·Boss #1 ｜ 本场伤害 18,420 ｜ 秒伤 412 ｜ 最高单次 16,270 ｜ 2击 · 44.7s"
+        );
+        assert!(report.log_line.contains("player_dmg=18420"));
+        assert!(report.log_line.contains("outcome=cleared"));
+    }
+
+    #[test]
+    fn mixed_player_and_other_damage_shows_share_percentage() {
+        let mut meter = MeterState::default();
+        meter.on_room_enter(&room_ctx(2, 8, 3, 0));
+        meter.on_tick(&tick_ctx(10_000, 1, 1, 1000));
+
+        meter.on_damage_hit(&TowerHitContext {
+            target_is_player: 0,
+            attacker_is_player: 1,
+            damage: 12_300,
+            hp_before: 20_000,
+        });
+        meter.on_damage_hit(&TowerHitContext {
+            target_is_player: 0,
+            attacker_is_player: 0,
+            damage: 6_120,
+            hp_before: 7_700,
+        });
+
+        meter.on_room_clear(&room_ctx(2, 8, 3, 1));
+        assert!(meter.on_tick(&tick_ctx(54_700, 1, 0, 800)).is_none());
+        let report = meter
+            .on_tick(&tick_ctx(54_900, 1, 0, 800))
+            .expect("should flush");
+
+        assert_eq!(
+            report.banner,
+            "第2幕·Boss #1 ｜ 本人伤害 12,300（总伤害 18,420 · 占比 66.8%）｜ 秒伤 275 ｜ 最高 12,300 ｜ 44.7s"
+        );
+    }
+
+    #[test]
+    fn summon_only_damage_formats_cleanly() {
+        let mut meter = MeterState::default();
+        meter.on_room_enter(&room_ctx(1, 2, 1, 0));
+        meter.on_tick(&tick_ctx(2_000, 1, 1, 1000));
+        meter.on_damage_hit(&TowerHitContext {
+            target_is_player: 0,
+            attacker_is_player: 0,
+            damage: 4_620,
+            hp_before: 4_620,
+        });
+        meter.on_room_clear(&room_ctx(1, 2, 1, 1));
+        assert!(meter.on_tick(&tick_ctx(10_200, 1, 0, 1000)).is_none());
+        let report = meter
+            .on_tick(&tick_ctx(10_350, 1, 0, 1000))
+            .expect("should flush");
+
+        assert_eq!(
+            report.banner,
+            "第1幕·小怪 #1 ｜ 本人伤害 0（敌方总掉血 4,620）｜ 耗时 8.2s"
+        );
+    }
+
+    #[test]
+    fn defeat_mid_combat_reports_damage_dealt() {
+        let mut meter = MeterState::default();
+        meter.on_room_enter(&room_ctx(1, 4, 2, 0));
+        meter.on_tick(&tick_ctx(5_000, 1, 1, 1000));
+        meter.on_damage_hit(&TowerHitContext {
+            target_is_player: 0,
+            attacker_is_player: 1,
+            damage: 3_500,
+            hp_before: 9_000,
+        });
+        meter.on_damage_hit(&TowerHitContext {
+            target_is_player: 1,
+            attacker_is_player: 0,
+            damage: 1_000,
+            hp_before: 1_000,
+        });
+
+        let report = meter
+            .on_tick(&tick_ctx(15_000, 1, 0, 0))
+            .expect("defeat should flush report when damage > 0");
+
+        assert_eq!(
+            report.banner,
+            "第1幕·精英·战败 #1 ｜ 本场伤害 3,500 ｜ 秒伤 350 ｜ 最高单次 3,500 ｜ 1击 · 10.0s"
+        );
+        assert!(report.log_line.contains("outcome=defeat"));
+        assert!(report.log_line.contains("taken_dmg=1000"));
+    }
+
+    #[test]
+    fn banner_never_triggers_sticky_or_warning_notice_keywords() {
+        let sticky_or_warning = [
+            "等待",
+            "正在",
+            "分离迷雾",
+            "已返回大赐福",
+            "请勿强退",
+            "请勿强制关闭",
+            "失败",
+            "超时",
+            "拒绝",
+            "上限",
+            "不足",
+            "错误",
+        ];
+
+        for (cleared, player_dmg, other_dmg) in [
+            (true, 18_420, 0),
+            (true, 12_300, 6_120),
+            (true, 0, 4_620),
+            (true, 0, 0),
+            (false, 3_500, 0),
+        ] {
+            let mut s = CombatSession::new(7, 3, 3, 12, Some(1_000), None, &[]);
+            s.cleared = cleared;
+            s.end_ms = Some(6_000);
+            s.player_damage = player_dmg;
+            s.other_enemy_damage = other_dmg;
+            s.player_hits = u32::from(player_dmg > 0);
+            s.max_player_hit = player_dmg as i32;
+            let (report, _) = s.finalize(6_000, 6_000);
+            for kw in sticky_or_warning {
+                assert!(
+                    !report.banner.contains(kw),
+                    "banner `{}` unexpectedly matched keyword `{kw}`",
+                    report.banner
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn target_hud_info_weakness_and_balanced_modes() {
+        let radagon = EnemyResistProfile {
+            hp: 13_339,
+            max_hp: 13_339,
+            damage_cuts: [0.9, 0.65, 0.9, 0.65, 0.8, 1.0, 0.8, 0.2],
+            status_resists: [(999, false), (320, false), (320, false), (550, false), (999, false)],
+        };
+        let info = build_target_hud_info("“碎星”拉塔恩".into(), true, &radagon);
+        assert_eq!(info.name, "“碎星”拉塔恩");
+        assert!(!info.weak_is_true_vuln);
+        assert_eq!(info.weak_tags, vec![("火 0%".to_string(), 5)]);
+        assert_eq!(
+            info.resist_tags,
+            vec!["圣 80%", "斩击 35%", "突刺 35%"]
+        );
+        assert_eq!(
+            info.status_vuln,
+            vec![("冻伤".to_string(), 1), ("腐败".to_string(), 2)]
+        );
+        assert_eq!(info.status_immune, vec!["出血", "催眠"]);
+
+        let avatar = EnemyResistProfile {
+            hp: 14_200,
+            max_hp: 14_200,
+            damage_cuts: [0.9, 1.0, 0.8, 0.9, 0.8, 1.4, 0.8, 0.6],
+            status_resists: [(320, true), (280, true), (310, false), (310, false), (999, false)],
+        };
+        let avatar_info = build_target_hud_info("黄金树化身".into(), true, &avatar);
+        assert!(avatar_info.weak_is_true_vuln);
+        assert_eq!(avatar_info.weak_tags, vec![("火 +40%".to_string(), 5)]);
+        assert_eq!(avatar_info.resist_tags, vec!["圣 40%"]);
+
+        let balanced = EnemyResistProfile {
+            hp: 8_000,
+            max_hp: 8_000,
+            damage_cuts: [0.8; 8],
+            status_resists: [(999, false); 5],
+        };
+        let bal_info = build_target_hud_info("均衡目标".into(), false, &balanced);
+        assert_eq!(bal_info.balanced_text.as_deref(), Some("全属性均衡 (减伤 20%)"));
+        assert_eq!(bal_info.status_immune.len(), 5);
+    }
+
+    #[test]
+    fn live_hud_snapshot_and_post_combat_expiry() {
+        let mut meter = MeterState::default();
+        assert!(!meter.build_hud_snapshot(500).visible);
+
+        meter.on_room_enter(&room_ctx(2, 71, 3, 0));
+        meter.on_tick(&tick_ctx(1_000, 1, 1, 1000));
+
+        let radahn_profile = EnemyResistProfile {
+            hp: 25_000,
+            max_hp: 25_000,
+            damage_cuts: [1.0, 1.1, 0.9, 1.0, 0.9, 0.9, 0.9, 1.2],
+            status_resists: [(320, false), (320, false), (320, false), (400, false), (999, false)],
+        };
+        let logs = meter.apply_world_poll(LiveWorldPoll {
+            world_ok: true,
+            fe_ok: true,
+            params_ok: true,
+            hud_visible: true,
+            locked_flag: false,
+            locked_handle_raw: u32::MAX,
+            boss_slots: 1,
+            tag_slots: 0,
+            local_player: Some((0x1000_0001, "我".into())),
+            target: Some(ResolvedTarget {
+                selector: 0x1010_0042,
+                npc_param_id: 47000010,
+                name: "“碎星”拉塔恩".into(),
+                is_locked: false,
+                source_layer: 4,
+                profile: radahn_profile,
+            }),
+            ..Default::default()
+        });
+        assert!(logs.iter().any(|d| d.contains("layer=4")));
+
+        meter.on_damage_hit(&TowerHitContext {
+            target_is_player: 0,
+            attacker_is_player: 1,
+            damage: 5_000,
+            hp_before: 25_000,
+        });
+
+        let live = meter.build_hud_snapshot(6_000);
+        assert!(live.visible);
+        assert!(live.in_combat);
+        assert_eq!(live.header_label, "第2幕 · Boss");
+        assert_eq!(live.player_damage, 5_000);
+        assert_eq!(live.dps, 1_000);
+        assert_eq!(live.duration_ms, 5_000);
+        assert!(live.party_rows.is_empty());
+        assert_eq!(
+            live.target.as_ref().map(|t| t.name.as_str()),
+            Some("“碎星”拉塔恩")
+        );
+
+        // Clear combat -> stays visible for 10s as post-combat summary
+        meter.on_room_clear(&room_ctx(2, 71, 3, 1));
+        assert!(meter.on_tick(&tick_ctx(6_000, 1, 0, 1000)).is_none());
+        let _ = meter.on_tick(&tick_ctx(6_200, 1, 0, 1000)).expect("flushes");
+        meter.apply_world_poll(LiveWorldPoll::default());
+
+        let post = meter.build_hud_snapshot(12_000);
+        assert!(post.visible);
+        assert!(!post.in_combat);
+        assert_eq!(post.header_label, "上场结算 · 第2幕 Boss");
+        assert_eq!(post.player_damage, 5_000);
+
+        let expired = meter.build_hud_snapshot(16_300);
+        assert!(!expired.visible);
+    }
+
+    #[test]
+    fn coop_per_player_damage_attribution_host_and_guest() {
+        let sample = |selector, hp, last_hit_by, fallback_attacker| EnemySample {
+            selector,
+            hp,
+            last_hit_by,
+            fallback_attacker,
+        };
+
+        // Case A: Host / 3-player Seamless Co-op where damage::after_hp fires for ALL hits first,
+        // then last_hit_by poll reconciles teammate damage cleanly without double-counting into 骨灰/异常
+        let mut host = MeterState::default();
+        host.on_room_enter(&room_ctx(2, 50, 3, 0));
+        host.on_tick(&tick_ctx(1_000, 1, 1, 1000));
+
+        // Initial snapshot of boss HP before hits
+        host.apply_world_poll(LiveWorldPoll {
+            world_ok: true,
+            fe_ok: true,
+            local_player: Some((0x1111, "小调香".into())),
+            teammates: vec![(0x2222, "死瞳队友".into()), (0x3333, "赌徒队友".into())],
+            enemy_samples: vec![sample(0x9001, 30_000, u32::MAX, None)],
+            ..Default::default()
+        });
+
+        // Local hit via damage::after_hp
+        host.on_damage_hit(&TowerHitContext {
+            target_is_player: 0,
+            attacker_is_player: 1,
+            damage: 6_000,
+            hp_before: 30_000,
+        });
+        // Poll sees boss HP drop by 6,000 attributed to local player -> must NOT double-count!
+        host.apply_world_poll(LiveWorldPoll {
+            world_ok: true,
+            fe_ok: true,
+            local_player: Some((0x1111, "小调香".into())),
+            teammates: vec![(0x2222, "死瞳队友".into()), (0x3333, "赌徒队友".into())],
+            enemy_samples: vec![sample(0x9001, 24_000, 0x1111, None)],
+            ..Default::default()
+        });
+
+        // Host damage::after_hp fires for teammate 0x2222's 10,000 hit with attacker_is_player = 0
+        host.on_damage_hit(&TowerHitContext {
+            target_is_player: 0,
+            attacker_is_player: 0,
+            damage: 10_000,
+            hp_before: 24_000,
+        });
+        // 50ms poll sees boss HP drop by 10,000 with last_hit_by = 0x2222 -> credits 0x2222 & reconciles other_enemy_damage back to 0!
+        host.apply_world_poll(LiveWorldPoll {
+            world_ok: true,
+            fe_ok: true,
+            local_player: Some((0x1111, "小调香".into())),
+            teammates: vec![(0x2222, "死瞳队友".into()), (0x3333, "赌徒队友".into())],
+            enemy_samples: vec![sample(0x9001, 14_000, 0x2222, None)],
+            ..Default::default()
+        });
+
+        // Teammate 0x3333 lands a 4,000 hit (same Host sequence)
+        host.on_damage_hit(&TowerHitContext {
+            target_is_player: 0,
+            attacker_is_player: 0,
+            damage: 4_000,
+            hp_before: 14_000,
+        });
+        host.apply_world_poll(LiveWorldPoll {
+            world_ok: true,
+            fe_ok: true,
+            local_player: Some((0x1111, "小调香".into())),
+            teammates: vec![(0x2222, "死瞳队友".into()), (0x3333, "赌徒队友".into())],
+            enemy_samples: vec![sample(0x9001, 10_000, 0x3333, None)],
+            ..Default::default()
+        });
+
+        let hud = host.build_hud_snapshot(11_000);
+        assert_eq!(hud.header_label, "第2幕 · Boss (3人联机)");
+        assert_eq!(hud.other_enemy_damage, 0);
+        assert_eq!(hud.total_enemy_damage, 20_000);
+        assert_eq!(hud.dps, 2_000);
+        assert_eq!(hud.party_rows.len(), 3);
+        assert_eq!(hud.party_rows[0].name, "死瞳队友");
+        assert_eq!(hud.party_rows[0].damage, 10_000);
+        assert_eq!(hud.party_rows[0].share_pct, 50);
+        assert_eq!(hud.party_rows[1].name, "小调香");
+        assert_eq!(hud.party_rows[1].damage, 6_000);
+        assert_eq!(hud.party_rows[1].share_pct, 30);
+        assert_eq!(hud.party_rows[2].name, "赌徒队友");
+        assert_eq!(hud.party_rows[2].damage, 4_000);
+        assert_eq!(hud.party_rows[2].share_pct, 20);
+
+        // Case B: 2-player Guest where Host syncs HP without last_hit_by (u32::MAX)
+        let mut guest2 = MeterState::default();
+        guest2.on_room_enter(&room_ctx(1, 3, 1, 0));
+        guest2.on_tick(&tick_ctx(1_000, 1, 1, 1000));
+        guest2.apply_world_poll(LiveWorldPoll {
+            world_ok: true,
+            fe_ok: true,
+            local_player: Some((0x1111, "客机".into())),
+            teammates: vec![(0x2222, "房主".into())],
+            enemy_samples: vec![sample(0x8001, 5_000, u32::MAX, None)],
+            ..Default::default()
+        });
+        guest2.on_damage_hit(&TowerHitContext {
+            target_is_player: 0,
+            attacker_is_player: 1,
+            damage: 1_500,
+            hp_before: 5_000,
+        });
+        guest2.apply_world_poll(LiveWorldPoll {
+            world_ok: true,
+            fe_ok: true,
+            local_player: Some((0x1111, "客机".into())),
+            teammates: vec![(0x2222, "房主".into())],
+            enemy_samples: vec![sample(0x8001, 1_500, u32::MAX, None)],
+            ..Default::default()
+        });
+
+        let ghud2 = guest2.build_hud_snapshot(6_000);
+        assert_eq!(ghud2.other_enemy_damage, 0);
+        assert_eq!(ghud2.total_enemy_damage, 3_500);
+        assert_eq!(ghud2.party_rows.len(), 2);
+        assert_eq!(ghud2.party_rows[0].name, "房主");
+        assert_eq!(ghud2.party_rows[0].damage, 2_000);
+        assert_eq!(ghud2.party_rows[1].name, "客机");
+        assert_eq!(ghud2.party_rows[1].damage, 1_500);
+
+        // Case C: 3-player Guest where last_hit_by is u32::MAX and fallback_attacker resolves 0x3333
+        let mut guest3 = MeterState::default();
+        guest3.on_room_enter(&room_ctx(2, 12, 3, 0));
+        guest3.on_tick(&tick_ctx(1_000, 1, 1, 1000));
+        guest3.apply_world_poll(LiveWorldPoll {
+            world_ok: true,
+            fe_ok: true,
+            local_player: Some((0x1111, "客机".into())),
+            teammates: vec![(0x2222, "房主".into()), (0x3333, "法师队友".into())],
+            enemy_samples: vec![sample(0x9002, 12_000, u32::MAX, None)],
+            ..Default::default()
+        });
+        guest3.on_damage_hit(&TowerHitContext {
+            target_is_player: 0,
+            attacker_is_player: 0,
+            damage: 2_500,
+            hp_before: 12_000,
+        });
+        guest3.apply_world_poll(LiveWorldPoll {
+            world_ok: true,
+            fe_ok: true,
+            local_player: Some((0x1111, "客机".into())),
+            teammates: vec![(0x2222, "房主".into()), (0x3333, "法师队友".into())],
+            enemy_samples: vec![sample(0x9002, 9_500, u32::MAX, Some(0x3333))],
+            ..Default::default()
+        });
+
+        let ghud3 = guest3.build_hud_snapshot(6_000);
+        assert_eq!(ghud3.other_enemy_damage, 0);
+        assert_eq!(ghud3.total_enemy_damage, 2_500);
+        assert_eq!(ghud3.party_rows[0].name, "法师队友");
+        assert_eq!(ghud3.party_rows[0].damage, 2_500);
+
+        // Clearing room immediately hides cached_target while preserving post-combat summary
+        guest3.on_room_clear(&room_ctx(2, 12, 3, 1));
+        assert!(guest3.cached_target.is_none());
+    }
+
+    #[test]
+    fn infer_guest_attacker_prefers_bullet_then_nearest_melee_teammate() {
+        let enemy = [10.0, 0.0, 10.0];
+        let local = [14.0, 0.0, 10.0];
+        let mates = vec![(0x2222, [20.0, 0.0, 10.0]), (0x3333, [11.0, 0.0, 10.0])];
+        let summons = vec![[18.0, 0.0, 10.0]];
+
+        // Teammate bullet within 6m wins over melee proximity
+        let mate_bullet = [([12.0, 0.0, 10.0], 0x2222)];
+        assert_eq!(
+            infer_guest_attacker(enemy, 0x1111, local, &mates, &summons, &mate_bullet),
+            Some(0x2222)
+        );
+        // Local player bullet within 6m prevents mis-crediting a teammate
+        let local_bullet = [([10.5, 0.0, 10.0], 0x1111)];
+        assert_eq!(
+            infer_guest_attacker(enemy, 0x1111, local, &mates, &summons, &local_bullet),
+            None
+        );
+        // Without bullets, nearest melee teammate closer than local & summons within 8m wins
+        assert_eq!(
+            infer_guest_attacker(enemy, 0x1111, local, &mates, &summons, &[]),
+            Some(0x3333)
+        );
+    }
+
+    #[test]
+    fn thousands_and_duration_formatting() {
+        assert_eq!(format_thousands(0), "0");
+        assert_eq!(format_thousands(999), "999");
+        assert_eq!(format_thousands(1_000), "1,000");
+        assert_eq!(format_thousands(18_420), "18,420");
+        assert_eq!(format_thousands(1_234_567), "1,234,567");
+
+        assert_eq!(format_duration(8_200), "8.2s");
+        assert_eq!(format_duration(59_999), "60.0s");
+        assert_eq!(format_duration(60_000), "1m00.0s");
+        assert_eq!(format_duration(78_400), "1m18.4s");
+    }
+}
