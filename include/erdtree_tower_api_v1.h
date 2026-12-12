@@ -1,6 +1,7 @@
 #ifndef ERDTREE_TOWER_API_V1_H
 #define ERDTREE_TOWER_API_V1_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -44,11 +45,27 @@ typedef struct TowerClassDef {
     const char *role;             /* short role tagline */
     const char *passive_name;
     const char *passive_desc;
-    uint8_t base_class_index;     /* 0=Vagabond,1=Hero,2=Samurai,3=Astrologer,4=Prophet,5=Confessor */
+    uint8_t base_class_index;     /* 0=Vagabond,1=Hero,2=Samurai,3=Astrologer,4=Prophet,5=Confessor,6=DeadEye */
     uint32_t starting_talisman;   /* 0 = use base class default */
     const int32_t (*starting_items)[3]; /* [tagged_item_id, quantity, ash_of_war_or_-1] */
     uint32_t starting_item_count;
 } TowerClassDef;
+
+#define TOWER_CLASS_REPLACE_KIT 1u
+#define TOWER_CLASS_DISABLE_BASE_PASSIVE 2u
+#define TOWER_CLASS_NO_TALISMAN 4u
+
+/* Zero initialize. All IDs here are raw parameter IDs, 0 leaves a slot empty.
+ * REPLACE_KIT also skips the base class gifts. starting_items are still granted.
+ * A nonzero starting_talisman is equipped with REPLACE_KIT unless NO_TALISMAN is set. */
+typedef struct TowerClassRulesV1 {
+    uint32_t flags;
+    uint32_t weapons[6];    /* L1, R1, L2, R2, L3, R3 */
+    uint32_t ammo[4];       /* arrow 1, bolt 1, arrow 2, bolt 2 */
+    uint32_t ammo_count[4]; /* 1..99 for occupied slots, 0 otherwise */
+    uint32_t armor[4];      /* head, body, arms, legs */
+    uint32_t spells[2];     /* consecutive, at most two memory slots total */
+} TowerClassRulesV1;
 
 typedef struct TowerBossAffixDef {
     const char *id;               /* "mod_id:affix_name" */
@@ -143,7 +160,35 @@ typedef struct TowerPluginApiV1 {
     int32_t (*set_custom_state)(const char *key, const char *val);
     int32_t (*query_run_snapshot)(TowerRunSnapshot *out);
     int32_t (*register_fmg_text)(int32_t fmg_id, const char *text);
+
+    /* ---- Appended to v1 (custom art). Check TOWER_API_HAS(api, register_image) before use:
+     *      older hosts report a smaller struct_size and do not have these entries. ----
+     *
+     * register_image: copies an RGBA8 image (width*height*4 bytes, row-major, no padding, straight alpha)
+     *   under the name "mod_id:image_name" (must be in your own mod's namespace).
+     *   1..2048 px per side; at most 256 images / 64 MiB across all plugins. Decode PNGs yourself.
+     *   Images are only used by the tower's own UI (reward cards, build panel, class cards);
+     *   native game menus (inventory, shop) are not affected.
+     * set_ember_icon: show the image as your custom ember's emblem (reward cards, build panel).
+     *   160x160 with a transparent background matches the built-in emblems.
+     * set_class_art: show the image as your custom class's card illustration; it is cropped to fill
+     *   the card (~220x210 px at 1600x900, keep faces in the upper third). 512x512 or larger recommended.
+     * The ember / class must be registered by the same mod first. Returns TOWER_OK, TOWER_ERR_NOT_FOUND
+     * (unknown ember/class/image), TOWER_ERR_DUPLICATE (image name taken) or TOWER_ERR_VALIDATION. */
+    int32_t (*register_image)(int32_t mod_handle, const char *name, const uint8_t *rgba, uint32_t width, uint32_t height);
+    int32_t (*set_ember_icon)(int32_t mod_handle, const char *ember_id, const char *image_name);
+    int32_t (*set_class_art)(int32_t mod_handle, const char *class_id, const char *image_name);
+    /* Gameplay mods only. Register the class first. The host copies rules and hooks.
+     * Hooks run only for the selected custom class. Check TOWER_API_HAS before use. */
+    int32_t (*set_class_rules)(int32_t mod_handle, const char *class_id, const TowerClassRulesV1 *rules);
+    int32_t (*register_class_hooks)(int32_t mod_handle, const char *class_id, const TowerHooksV1 *hooks);
+    /* Returns byte count excluding NUL, ERR_NOT_FOUND if inactive, or ERR_BUFFER_TOO_SMALL. */
+    int32_t (*get_custom_class_id)(char *buf, uint32_t buf_len);
 } TowerPluginApiV1;
+
+/* True when the host's API table includes `member` (entries appended after the first v1 release). */
+#define TOWER_API_HAS(api, member) \
+    ((api)->struct_size >= offsetof(TowerPluginApiV1, member) + sizeof(((TowerPluginApiV1 *)0)->member))
 
 /*
  * Plugin entry point (exported by your DLL inside `plugins/`):

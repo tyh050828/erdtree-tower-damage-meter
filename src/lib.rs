@@ -171,6 +171,17 @@ pub struct TowerPluginApiV1 {
     pub set_custom_state: extern "C" fn(*const c_char, *const c_char) -> i32,
     pub query_run_snapshot: extern "C" fn(*mut TowerRunSnapshot) -> i32,
     pub register_fmg_text: extern "C" fn(i32, *const c_char) -> i32,
+    pub register_image: Option<extern "C" fn(i32, *const c_char, *const u8, u32, u32) -> i32>,
+    pub set_ember_icon: Option<extern "C" fn(i32, *const c_char, *const c_char) -> i32>,
+    pub set_class_art: Option<extern "C" fn(i32, *const c_char, *const c_char) -> i32>,
+    pub set_class_rules: Option<extern "C" fn(i32, *const c_char, *const std::ffi::c_void) -> i32>,
+    pub register_class_hooks: Option<extern "C" fn(i32, *const c_char, *const TowerHooksV1) -> i32>,
+    pub get_custom_class_id: Option<extern "C" fn(*mut c_char, u32) -> i32>,
+}
+
+#[inline]
+fn is_valid_user_ptr(addr: usize) -> bool {
+    addr > 0x10000 && addr < 0x7FFF_FFFF_0000
 }
 
 static HOST_API: AtomicUsize = AtomicUsize::new(0);
@@ -1210,7 +1221,7 @@ fn safe_read_menu_string(ms: &MenuString) -> Option<String> {
             return Some(s);
         }
         let ptr = ms.static_string;
-        if ptr.is_null() || (ptr as usize) <= 0x10000 {
+        if !is_valid_user_ptr(ptr as usize) {
             return None;
         }
         let mut len = 0usize;
@@ -1236,7 +1247,7 @@ fn safe_read_menu_string(ms: &MenuString) -> Option<String> {
 fn safe_read_player_game_name(player: &PlayerIns) -> Option<String> {
     catch_unwind(AssertUnwindSafe(|| {
         let pgd_ptr = player.player_game_data.as_ptr();
-        if pgd_ptr.is_null() || (pgd_ptr as usize) <= 0x10000 {
+        if !is_valid_user_ptr(pgd_ptr as usize) {
             return None;
         }
         let name_offset = offset_of!(PlayerGameData, chr_type) + 4;
@@ -1319,12 +1330,12 @@ const RESIST_SLOT_OFFSET: usize = offset_of!(ChrInsModuleContainer, time_act) + 
 fn read_resist_module(chr: &ChrIns) -> Option<([i32; 7], [i32; 7])> {
     catch_unwind(AssertUnwindSafe(|| {
         let container_ptr = (&*chr.modules) as *const ChrInsModuleContainer as *const u8;
-        if (container_ptr as usize) <= 0x10000 {
+        if !is_valid_user_ptr(container_ptr as usize) {
             return None;
         }
         let resist_ptr =
             unsafe { (container_ptr.add(RESIST_SLOT_OFFSET) as *const usize).read_unaligned() };
-        if resist_ptr <= 0x10000 || !resist_ptr.is_multiple_of(8) {
+        if !is_valid_user_ptr(resist_ptr) || !resist_ptr.is_multiple_of(8) {
             return None;
         }
         let remaining = unsafe { ((resist_ptr + 0x10) as *const [i32; 7]).read_unaligned() };
@@ -1405,7 +1416,9 @@ fn lookup_chr_by_handle<'a>(world: &'a WorldChrMan, handle: &FieldInsHandle) -> 
     let chr_set = world.chr_sets.get(container)?.as_ref()?;
     if index < chr_set.capacity as usize {
         let entry = unsafe { chr_set.entries.add(index).as_ref() };
-        if let Some(ptr) = entry.chr_ins {
+        if let Some(ptr) = entry.chr_ins
+            && is_valid_user_ptr(ptr.as_ptr() as usize)
+        {
             let chr = unsafe { ptr.as_ref() };
             if chr.field_ins_handle == *handle {
                 return Some(chr);
@@ -1972,17 +1985,16 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
     let Some(api_ref) = (unsafe { api.as_ref() }) else {
         return TOWER_ERR_INVALID_ARG;
     };
-    if api_ref.api_version != API_VERSION
-        || (api_ref.struct_size as usize) < std::mem::size_of::<TowerPluginApiV1>()
-    {
+    const BASE_V1_SIZE: usize = std::mem::offset_of!(TowerPluginApiV1, register_image);
+    if api_ref.api_version != API_VERSION || (api_ref.struct_size as usize) < BASE_V1_SIZE {
         return TOWER_ERR_INVALID_ARG;
     }
 
     let desc = TowerModDesc {
         id: c"community.combat_damage".as_ptr(),
-        version: c"1.4.0".as_ptr(),
+        version: c"1.4.1".as_ptr(),
         name: c"弱点侦测 & 伤害统计（Demo）".as_ptr(),
-        author: c"tyh050828".as_ptr(),
+        author: c"蓝波大人".as_ptr(),
         scope: SCOPE_CLIENT_ONLY,
     };
     let handle = (api_ref.register_mod)(&desc);
@@ -2010,7 +2022,7 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
 
     (api_ref.log_message)(
         handle,
-        c"loaded v1.4.0 (lock-on target poise + status gauges + Seamless Co-op DPS + RVA-free ER 2.7.2.0)"
+        c"loaded v1.4.1 (v145 compatible + lock-on target poise + status gauges + Seamless Co-op DPS + pointer hardened)"
             .as_ptr(),
     );
     TOWER_OK
