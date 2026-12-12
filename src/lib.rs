@@ -838,7 +838,7 @@ impl MeterState {
             s.apply_enemy_samples(local_sel, &mate_sels, &poll.summon_selectors, &poll.enemy_samples);
         }
 
-        if let Some(res) = poll.target {
+        if let Some(res) = poll.target.filter(|t| t.is_locked) {
             self.last_none_sig = None;
             self.cached_target = Some(build_target_hud_info(
                 res.name.clone(),
@@ -1271,7 +1271,7 @@ fn lookup_chr_by_handle<'a>(world: &'a WorldChrMan, handle: &FieldInsHandle) -> 
         .map(|chr| &*chr)
 }
 
-fn read_live_world(allow_proximity_fallback: bool) -> LiveWorldPoll {
+fn read_live_world() -> LiveWorldPoll {
     let mut poll = LiveWorldPoll::default();
 
     let fe_opt = match catch_unwind(AssertUnwindSafe(|| unsafe { CSFeManImp::instance() })) {
@@ -1483,7 +1483,7 @@ fn read_live_world(allow_proximity_fallback: bool) -> LiveWorldPoll {
         }
     }));
 
-    // Resolve target weakness profile (5 RVA-free layers)
+    // Resolve target weakness profile (strictly lock-on-only, RVA-free)
     let locked_handle = player.locked_on_enemy;
     poll.locked_flag = player.chr_ins.is_locked_on;
     poll.locked_handle_raw = locked_handle.selector.0;
@@ -1497,146 +1497,93 @@ fn read_live_world(allow_proximity_fallback: bool) -> LiveWorldPoll {
 
     let mut chosen: Option<(&ChrIns, bool, u8)> = None;
     let resolve_res = catch_unwind(AssertUnwindSafe(|| {
-        // Layer 1: direct PlayerIns::locked_on_enemy
-        if !locked_handle.is_empty()
-            && locked_handle.selector.field_ins_type() == Some(FieldInsType::Chr)
-            && locked_handle != player_handle
-            && !ally_selectors.contains(&locked_handle.selector.0)
-            && let Some(chr) = lookup_chr_by_handle(world, &locked_handle)
-            && is_live_enemy(player_handle, chr)
-        {
-            chosen = Some((chr, true, 1));
-        }
+        if player.chr_ins.is_locked_on {
+            // Layer 1: direct PlayerIns::locked_on_enemy
+            if !locked_handle.is_empty()
+                && locked_handle.selector.field_ins_type() == Some(FieldInsType::Chr)
+                && locked_handle != player_handle
+                && !ally_selectors.contains(&locked_handle.selector.0)
+                && let Some(chr) = lookup_chr_by_handle(world, &locked_handle)
+                && is_live_enemy(player_handle, chr)
+            {
+                chosen = Some((chr, true, 1));
+            }
 
-        // Layer 2a: player.chr_ins.is_locked_on -> closest enemy to lock_on_target_position
-        if chosen.is_none() && player.chr_ins.is_locked_on {
-            let lpos = {
-                let p = player.chr_ins.lock_on_target_position;
-                [p.0, p.1, p.2]
-            };
-            let mut best: Option<(&ChrIns, f32)> = None;
-            let consider = |chr: &'static ChrIns, best: &mut Option<(&'static ChrIns, f32)>| {
-                if ally_selectors.contains(&chr.field_ins_handle.selector.0)
-                    || !is_live_enemy(player_handle, chr)
-                {
-                    return;
-                }
-                let d2 = dist_sq_havok(chr, lpos);
-                if d2 <= 625.0 && best.is_none_or(|(_, bd)| d2 < bd) {
-                    *best = Some((chr, d2));
-                }
-            };
-            for (bh, _) in &boss_handles {
-                if let Some(chr) = lookup_chr_by_handle(world, bh) {
-                    consider(chr, &mut best);
-                }
-            }
-            for &(th, _) in &tag_handles {
-                if let Some(chr) = lookup_chr_by_handle(world, &th) {
-                    consider(chr, &mut best);
-                }
-            }
-            if best.is_none() {
-                for chr in world.chr_sets.iter().flatten().flat_map(|s| s.characters()) {
-                    if chr.team_type != 0 {
+            // Layer 2a: player.chr_ins.is_locked_on -> closest enemy to lock_on_target_position
+            if chosen.is_none() {
+                let lpos = {
+                    let p = player.chr_ins.lock_on_target_position;
+                    [p.0, p.1, p.2]
+                };
+                let mut best: Option<(&ChrIns, f32)> = None;
+                let consider = |chr: &'static ChrIns, best: &mut Option<(&'static ChrIns, f32)>| {
+                    if ally_selectors.contains(&chr.field_ins_handle.selector.0)
+                        || !is_live_enemy(player_handle, chr)
+                    {
+                        return;
+                    }
+                    let d2 = dist_sq_havok(chr, lpos);
+                    if d2 <= 625.0 && best.is_none_or(|(_, bd)| d2 < bd) {
+                        *best = Some((chr, d2));
+                    }
+                };
+                for (bh, _) in &boss_handles {
+                    if let Some(chr) = lookup_chr_by_handle(world, bh) {
                         consider(chr, &mut best);
                     }
                 }
-            }
-            if let Some((chr, _)) = best {
-                chosen = Some((chr, true, 2));
-            }
-        }
-
-        // Layer 2b: any live enemy flagged as chr.is_locked_on
-        if chosen.is_none() {
-            let mut best: Option<(&ChrIns, f32)> = None;
-            let consider = |chr: &'static ChrIns, best: &mut Option<(&'static ChrIns, f32)>| {
-                if !chr.is_locked_on
-                    || ally_selectors.contains(&chr.field_ins_handle.selector.0)
-                    || !is_live_enemy(player_handle, chr)
-                {
-                    return;
-                }
-                let d2 = dist_sq_havok(chr, player_pos);
-                if best.is_none_or(|(_, bd)| d2 < bd) {
-                    *best = Some((chr, d2));
-                }
-            };
-            for (bh, _) in &boss_handles {
-                if let Some(chr) = lookup_chr_by_handle(world, bh) {
-                    consider(chr, &mut best);
-                }
-            }
-            for &(th, _) in &tag_handles {
-                if let Some(chr) = lookup_chr_by_handle(world, &th) {
-                    consider(chr, &mut best);
-                }
-            }
-            if best.is_none() {
-                for chr in world.chr_sets.iter().flatten().flat_map(|s| s.characters()) {
-                    if chr.team_type != 0 && dist_sq_havok(chr, player_pos) <= 3_600.0 {
+                for &(th, _) in &tag_handles {
+                    if let Some(chr) = lookup_chr_by_handle(world, &th) {
                         consider(chr, &mut best);
                     }
                 }
-            }
-            if let Some((chr, _)) = best {
-                chosen = Some((chr, true, 2));
-            }
-        }
-
-        // Layer 3: active enemy tag display
-        if chosen.is_none() {
-            tag_handles.sort_by(|a, b| a.1.total_cmp(&b.1));
-            for (th, _) in &tag_handles {
-                if !ally_selectors.contains(&th.selector.0)
-                    && let Some(chr) = lookup_chr_by_handle(world, th)
-                    && is_live_enemy(player_handle, chr)
-                {
-                    let locked = chr.is_locked_on || player.chr_ins.is_locked_on;
-                    chosen = Some((chr, locked, 3));
-                    break;
+                if best.is_none() {
+                    for chr in world.chr_sets.iter().flatten().flat_map(|s| s.characters()) {
+                        if chr.team_type != 0 {
+                            consider(chr, &mut best);
+                        }
+                    }
+                }
+                if let Some((chr, _)) = best {
+                    chosen = Some((chr, true, 2));
                 }
             }
-        }
 
-        // Layer 4: active Boss health display fallback
-        if chosen.is_none() {
-            let mut best: Option<(&ChrIns, f32)> = None;
-            for (bh, _) in &boss_handles {
-                if !ally_selectors.contains(&bh.selector.0)
-                    && let Some(chr) = lookup_chr_by_handle(world, bh)
-                    && is_live_enemy(player_handle, chr)
-                {
+            // Layer 2b: any live enemy flagged as chr.is_locked_on
+            if chosen.is_none() {
+                let mut best: Option<(&ChrIns, f32)> = None;
+                let consider = |chr: &'static ChrIns, best: &mut Option<(&'static ChrIns, f32)>| {
+                    if !chr.is_locked_on
+                        || ally_selectors.contains(&chr.field_ins_handle.selector.0)
+                        || !is_live_enemy(player_handle, chr)
+                    {
+                        return;
+                    }
                     let d2 = dist_sq_havok(chr, player_pos);
                     if best.is_none_or(|(_, bd)| d2 < bd) {
-                        best = Some((chr, d2));
+                        *best = Some((chr, d2));
+                    }
+                };
+                for (bh, _) in &boss_handles {
+                    if let Some(chr) = lookup_chr_by_handle(world, bh) {
+                        consider(chr, &mut best);
                     }
                 }
-            }
-            if let Some((chr, _)) = best {
-                let locked = chr.is_locked_on || player.chr_ins.is_locked_on;
-                chosen = Some((chr, locked, 4));
-            }
-        }
-
-        // Layer 5: nearest live enemy within 25m during active combat when no boss/tag handle matched
-        if chosen.is_none() && allow_proximity_fallback && boss_handles.is_empty() {
-            let mut best: Option<(&ChrIns, f32)> = None;
-            for chr in world.chr_sets.iter().flatten().flat_map(|s| s.characters()) {
-                if chr.team_type == 0
-                    || ally_selectors.contains(&chr.field_ins_handle.selector.0)
-                    || !is_live_enemy(player_handle, chr)
-                {
-                    continue;
+                for &(th, _) in &tag_handles {
+                    if let Some(chr) = lookup_chr_by_handle(world, &th) {
+                        consider(chr, &mut best);
+                    }
                 }
-                let d2 = dist_sq_havok(chr, player_pos);
-                if d2 <= 625.0 && best.is_none_or(|(_, bd)| d2 < bd) {
-                    best = Some((chr, d2));
+                if best.is_none() {
+                    for chr in world.chr_sets.iter().flatten().flat_map(|s| s.characters()) {
+                        if chr.team_type != 0 && dist_sq_havok(chr, player_pos) <= 3_600.0 {
+                            consider(chr, &mut best);
+                        }
+                    }
                 }
-            }
-            if let Some((chr, _)) = best {
-                chosen = Some((chr, false, 5));
+                if let Some((chr, _)) = best {
+                    chosen = Some((chr, true, 2));
+                }
             }
         }
     }));
@@ -1676,13 +1623,7 @@ fn read_live_world(allow_proximity_fallback: bool) -> LiveWorldPoll {
     let name = boss_name_for(chr.field_ins_handle)
         .map(str::to_string)
         .or_else(|| enemy_tag_names.get(&chr.field_ins_handle.selector.0).cloned())
-        .unwrap_or_else(|| {
-            if is_locked {
-                "锁定目标".to_string()
-            } else {
-                "当前目标".to_string()
-            }
-        });
+        .unwrap_or_else(|| "锁定目标".to_string());
 
     poll.target = Some(ResolvedTarget {
         selector: chr.field_ins_handle.selector.0,
@@ -1827,15 +1768,15 @@ extern "C" fn hook_on_tick(ctx: *const TowerTickContext) {
     let Some(ctx) = (unsafe { ctx.as_ref() }) else {
         return;
     };
-    let (fight_report, should_poll_hud, allow_proximity, immediate_hud) =
+    let (fight_report, should_poll_hud, immediate_hud) =
         catch_unwind(AssertUnwindSafe(|| {
             let Ok(mut m) = meter().lock() else {
-                return (None, false, false, None);
+                return (None, false, None);
             };
             let fight_report = m.on_tick(ctx);
             if ctx.snapshot.active == 0 {
                 m.cached_target = None;
-                return (fight_report, false, false, Some(HudSnapshot::default()));
+                return (fight_report, false, Some(HudSnapshot::default()));
             }
             let in_active_combat = m.active.as_ref().is_some_and(|s| !s.cleared);
             let interval = if in_active_combat {
@@ -1849,16 +1790,16 @@ extern "C" fn hook_on_tick(ctx: *const TowerTickContext) {
                 m.last_hud_poll_ms = ctx.uptime_ms;
             }
             let immediate = (!should_poll).then(|| m.build_hud_snapshot(ctx.uptime_ms));
-            (fight_report, should_poll, in_active_combat, immediate)
+            (fight_report, should_poll, immediate)
         }))
-        .unwrap_or((None, false, false, None));
+        .unwrap_or((None, false, None));
 
     if let Some(hud) = immediate_hud {
         overlay::update(hud);
     }
 
     if should_poll_hud {
-        let poll = read_live_world(allow_proximity);
+        let poll = read_live_world();
         let (hud, logs) = catch_unwind(AssertUnwindSafe(|| {
             let Ok(mut m) = meter().lock() else {
                 return (HudSnapshot::default(), Vec::new());
@@ -1892,9 +1833,9 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
 
     let desc = TowerModDesc {
         id: c"community.combat_damage".as_ptr(),
-        version: c"1.3.2".as_ptr(),
-        name: c"弱点侦测 & 伤害统计 / Weakness & DPS Meter".as_ptr(),
-        author: c"Community".as_ptr(),
+        version: c"1.3.3".as_ptr(),
+        name: c"弱点侦测 & 伤害统计（Demo）".as_ptr(),
+        author: c"tyh050828".as_ptr(),
         scope: SCOPE_CLIENT_ONLY,
     };
     let handle = (api_ref.register_mod)(&desc);
@@ -1922,7 +1863,7 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
 
     (api_ref.log_message)(
         handle,
-        c"loaded v1.3.2 (Seamless Co-op Host reconciliation + Guest 3-4p attribution + RVA-free ER 2.7.2.0)"
+        c"loaded v1.3.3 (lock-on-only target weakness + Seamless Co-op DPS + RVA-free ER 2.7.2.0)"
             .as_ptr(),
     );
     TOWER_OK
@@ -2206,11 +2147,11 @@ mod tests {
                 name: "“碎星”拉塔恩".into(),
                 is_locked: false,
                 source_layer: 4,
-                profile: radahn_profile,
+                profile: radahn_profile.clone(),
             }),
             ..Default::default()
         });
-        assert!(logs.iter().any(|d| d.contains("layer=4")));
+        assert!(!logs.iter().any(|d| d.starts_with("target_diag ")));
 
         meter.on_damage_hit(&TowerHitContext {
             target_is_player: 0,
@@ -2218,6 +2159,36 @@ mod tests {
             damage: 5_000,
             hp_before: 25_000,
         });
+
+        // Combat active without lock-on -> DPS card is visible, target weakness/HP section stays hidden
+        let unlocked_live = meter.build_hud_snapshot(5_000);
+        assert!(unlocked_live.visible);
+        assert!(unlocked_live.in_combat);
+        assert_eq!(unlocked_live.player_damage, 5_000);
+        assert!(unlocked_live.target.is_none());
+
+        // Lock onto Radahn -> target name, HP and weaknesses appear
+        let lock_logs = meter.apply_world_poll(LiveWorldPoll {
+            world_ok: true,
+            fe_ok: true,
+            params_ok: true,
+            hud_visible: true,
+            locked_flag: true,
+            locked_handle_raw: 0x1010_0042,
+            boss_slots: 1,
+            tag_slots: 0,
+            local_player: Some((0x1000_0001, "我".into())),
+            target: Some(ResolvedTarget {
+                selector: 0x1010_0042,
+                npc_param_id: 47000010,
+                name: "“碎星”拉塔恩".into(),
+                is_locked: true,
+                source_layer: 1,
+                profile: radahn_profile,
+            }),
+            ..Default::default()
+        });
+        assert!(lock_logs.iter().any(|d| d.contains("layer=1")));
 
         let live = meter.build_hud_snapshot(6_000);
         assert!(live.visible);
@@ -2231,6 +2202,26 @@ mod tests {
             live.target.as_ref().map(|t| t.name.as_str()),
             Some("“碎星”拉塔恩")
         );
+
+        // Unlock mid-combat -> target disappears immediately while DPS stays visible
+        meter.apply_world_poll(LiveWorldPoll {
+            world_ok: true,
+            fe_ok: true,
+            params_ok: true,
+            hud_visible: true,
+            locked_flag: false,
+            locked_handle_raw: u32::MAX,
+            boss_slots: 1,
+            tag_slots: 0,
+            local_player: Some((0x1000_0001, "我".into())),
+            target: None,
+            ..Default::default()
+        });
+        let unlocked_after = meter.build_hud_snapshot(6_100);
+        assert!(unlocked_after.visible);
+        assert!(unlocked_after.in_combat);
+        assert_eq!(unlocked_after.player_damage, 5_000);
+        assert!(unlocked_after.target.is_none());
 
         // Clear combat -> stays visible for 10s as post-combat summary
         meter.on_room_clear(&room_ctx(2, 71, 3, 1));
