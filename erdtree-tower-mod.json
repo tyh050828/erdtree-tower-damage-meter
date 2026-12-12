@@ -1,7 +1,7 @@
 {
   "id": "community.combat_damage",
-  "name": "弱点侦测 & 伤害统计 / Weakness & DPS Meter",
-  "description": "纯客户端实战助手：右上角黄金树风格实时 HUD 浮窗，支持单人与无缝联机多人分开统计每位玩家的独立伤害、秒伤与输出占比排行榜，并自动识别锁定目标/Boss 的属性弱点、高抗性与异常耐性/免疫，不影响联机校验。",
+  "name": "弱点侦测 & 伤害统计（Demo） / Weakness & DPS Meter (Demo)",
+  "description": "【Demo 版】纯客户端实战助手：右上角黄金树风格实时 HUD 浮窗，支持单人与无缝联机多人分开统计每位玩家的独立伤害、秒伤与输出占比排行榜（联机分人统计处于 Demo 测试阶段），并自动识别锁定目标/Boss 的属性弱点、高抗性与异常耐性/免疫，不影响联机校验。",
   "author": "Community",
   "version": "1.3.2",
   "scope": "client",
