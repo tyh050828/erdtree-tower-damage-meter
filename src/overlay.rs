@@ -100,6 +100,9 @@ pub(crate) struct HudSnapshot {
     pub dps: u64,
     pub max_hit: u64,
     pub hits: u32,
+    pub taken_damage: u64,
+    pub taken_hits: u32,
+    pub run_player_damage: u64,
     pub duration_ms: u64,
     pub party_rows: Vec<PlayerHudRow>,
     pub target: Option<TargetHudInfo>,
@@ -263,10 +266,29 @@ unsafe extern "system" fn overlay_wnd_proc(
     }
 }
 
+#[derive(Clone)]
+struct CachedFormats {
+    scale_key: i32,
+    header: IDWriteTextFormat,
+    time: IDWriteTextFormat,
+    label: IDWriteTextFormat,
+    label_right: IDWriteTextFormat,
+    val_dmg: IDWriteTextFormat,
+    val_dps: IDWriteTextFormat,
+    target_name: IDWriteTextFormat,
+    hp: IDWriteTextFormat,
+    pill: IDWriteTextFormat,
+    party_name: IDWriteTextFormat,
+    party_stat: IDWriteTextFormat,
+    gauge_lbl: IDWriteTextFormat,
+    gauge_val: IDWriteTextFormat,
+}
+
 struct Renderer {
     d2d: ID2D1Factory,
     dwrite: IDWriteFactory,
     dc_rt: ID2D1DCRenderTarget,
+    formats: Option<CachedFormats>,
 }
 
 impl Renderer {
@@ -285,7 +307,39 @@ impl Renderer {
             minLevel: Default::default(),
         };
         let dc_rt = unsafe { d2d.CreateDCRenderTarget(&rt_props)? };
-        Ok(Self { d2d, dwrite, dc_rt })
+        Ok(Self {
+            d2d,
+            dwrite,
+            dc_rt,
+            formats: None,
+        })
+    }
+
+    fn get_formats(&mut self, s: f32) -> windows::core::Result<CachedFormats> {
+        let scale_key = (s * 100.0).round() as i32;
+        if let Some(cached) = &self.formats
+            && cached.scale_key == scale_key
+        {
+            return Ok(cached.clone());
+        }
+        let next = CachedFormats {
+            scale_key,
+            header: self.make_format(13.5 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true)?,
+            time: self.make_format(13.5 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
+            label: self.make_format(12.5 * s, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false)?,
+            label_right: self.make_format(12.5 * s, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false)?,
+            val_dmg: self.make_format(20.5 * s, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false)?,
+            val_dps: self.make_format(20.5 * s, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false)?,
+            target_name: self.make_format(14.0 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true)?,
+            hp: self.make_format(12.0 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
+            pill: self.make_format(12.0 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
+            party_name: self.make_format(12.5 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true)?,
+            party_stat: self.make_format(12.5 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false)?,
+            gauge_lbl: self.make_format(11.5 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true)?,
+            gauge_val: self.make_format(11.5 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false)?,
+        };
+        self.formats = Some(next.clone());
+        Ok(next)
     }
 
     fn make_format(
@@ -383,24 +437,12 @@ impl Renderer {
         Ok(())
     }
 
-    fn render_card(&self, overlay_hwnd: HWND, snap: &HudSnapshot, dst_x: i32, dst_y: i32, width: i32, s: f32) -> windows::core::Result<()> {
+    fn render_card(&mut self, overlay_hwnd: HWND, snap: &HudSnapshot, dst_x: i32, dst_y: i32, width: i32, s: f32) -> windows::core::Result<()> {
         let pad_x = 14.0 * s;
         let pad_y = 11.0 * s;
         let inner_w = (width as f32) - pad_x * 2.0;
 
-        let fmt_header = self.make_format(13.5 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true)?;
-        let fmt_time = self.make_format(13.5 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?;
-        let fmt_label = self.make_format(12.5 * s, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false)?;
-        let fmt_label_right = self.make_format(12.5 * s, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false)?;
-        let fmt_val_dmg = self.make_format(20.5 * s, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false)?;
-        let fmt_val_dps = self.make_format(20.5 * s, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false)?;
-        let fmt_target_name = self.make_format(14.0 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true)?;
-        let fmt_hp = self.make_format(12.0 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?;
-        let fmt_pill = self.make_format(12.0 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?;
-        let fmt_party_name = self.make_format(12.5 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true)?;
-        let fmt_party_stat = self.make_format(12.5 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false)?;
-        let fmt_gauge_lbl = self.make_format(11.5 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true)?;
-        let fmt_gauge_val = self.make_format(11.5 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false)?;
+        let fmts = self.get_formats(s)?;
 
         // Measure dynamic content height first
         let mut cursor_y = pad_y;
@@ -439,6 +481,13 @@ impl Renderer {
             }
         }
 
+        let has_meta = snap.taken_damage > 0
+            || (snap.run_player_damage > 0 && snap.run_player_damage > snap.player_damage);
+        let meta_y = cursor_y;
+        if has_meta {
+            cursor_y += 16.0 * s;
+        }
+
         // Precompute pill rows if target exists
         struct LaidPill {
             text: String,
@@ -460,7 +509,7 @@ impl Renderer {
             let mut x = pills_start_x;
             let mut y_off = 0.0_f32;
             for (text, rgb) in items {
-                let (_, tw, _) = self.layout(text, &fmt_pill, inner_w, pill_h)?;
+                let (_, tw, _) = self.layout(text, &fmts.pill, inner_w, pill_h)?;
                 let pw = (tw + pill_pad_x * 2.0).min(inner_w - tag_label_w);
                 if x > pills_start_x && x + pw > pills_max_x + 0.5 {
                     x = pills_start_x;
@@ -743,10 +792,10 @@ impl Renderer {
             let cy_head = header_y + header_h * 0.5;
             self.draw_diamond(pad_x + 4.0 * s, cy_head, 3.3 * s, &b_gold, snap.in_combat, 1.2 * s)?;
             let time_str = format_clock_ms(snap.duration_ms);
-            let (l_time, time_w, _) = self.layout(&time_str, &fmt_time, 92.0 * s, header_h)?;
+            let (l_time, time_w, _) = self.layout(&time_str, &fmts.time, 92.0 * s, header_h)?;
             self.draw_text(&l_time, cw - pad_x - 92.0 * s, header_y, &b_gold, &text_shadow, s);
             let head_max_w = (inner_w - 14.0 * s - time_w - 8.0 * s).max(40.0);
-            let (l_head, _, _) = self.layout(&snap.header_label, &fmt_header, head_max_w, header_h)?;
+            let (l_head, _, _) = self.layout(&snap.header_label, &fmts.header, head_max_w, header_h)?;
             self.draw_text(&l_head, pad_x + 12.0 * s, header_y, &b_gold, &text_shadow, s);
 
             if coop_mode {
@@ -754,9 +803,9 @@ impl Renderer {
                 let team_dmg_str = format!("队伍总伤 {}", format_thousands(total_team));
                 let team_dps_str = format!("队伍秒伤 {}/s", format_thousands(snap.dps));
                 let half_w = (inner_w - col_gap) * 0.5;
-                let (l_tdmg, _, _) = self.layout(&team_dmg_str, &fmt_label, half_w + 20.0 * s, 18.0 * s)?;
+                let (l_tdmg, _, _) = self.layout(&team_dmg_str, &fmts.label, half_w + 20.0 * s, 18.0 * s)?;
                 self.draw_text(&l_tdmg, pad_x, team_sum_y, &b_parchment, &text_shadow, s);
-                let (l_tdps, _, _) = self.layout(&team_dps_str, &fmt_label_right, half_w + 20.0 * s, 18.0 * s)?;
+                let (l_tdps, _, _) = self.layout(&team_dps_str, &fmts.label_right, half_w + 20.0 * s, 18.0 * s)?;
                 self.draw_text(&l_tdps, cw - pad_x - half_w - 20.0 * s, team_sum_y, &b_gold, &text_shadow, s);
 
                 let max_row_dmg = snap
@@ -777,7 +826,7 @@ impl Renderer {
                         format_thousands(row.dps),
                         row.share_pct
                     );
-                    let (l_stat, stat_w, _) = self.layout(&stat_text, &fmt_party_stat, inner_w * 0.72, 17.0 * s)?;
+                    let (l_stat, stat_w, _) = self.layout(&stat_text, &fmts.party_stat, inner_w * 0.72, 17.0 * s)?;
                     let stat_brush = if row.is_local { &b_gold } else { &b_parchment };
                     self.draw_text(&l_stat, cw - pad_x - inner_w * 0.72, ry, stat_brush, &text_shadow, s);
 
@@ -789,7 +838,7 @@ impl Renderer {
                     } else {
                         &b_muted
                     };
-                    let (l_name, _, _) = self.layout(&row.name, &fmt_party_name, name_max_w, 17.0 * s)?;
+                    let (l_name, _, _) = self.layout(&row.name, &fmts.party_name, name_max_w, 17.0 * s)?;
                     self.draw_text(&l_name, pad_x, ry, name_brush, &text_shadow, s);
 
                     let bar_y = ry + 17.5 * s;
@@ -824,26 +873,26 @@ impl Renderer {
             } else {
                 // Row 2: Total Damage + Live DPS
                 let half_w = (inner_w - col_gap) * 0.5;
-                let (l_dmg_lbl, _, _) = self.layout("总伤害", &fmt_label, half_w, 16.0 * s)?;
+                let (l_dmg_lbl, _, _) = self.layout("总伤害", &fmts.label, half_w, 16.0 * s)?;
                 self.draw_text(&l_dmg_lbl, pad_x, label_y, &b_muted, &text_shadow, s);
 
-                let (l_dps_lbl, _, _) = self.layout("秒伤 DPS", &fmt_label_right, half_w, 16.0 * s)?;
+                let (l_dps_lbl, _, _) = self.layout("秒伤 DPS", &fmts.label_right, half_w, 16.0 * s)?;
                 self.draw_text(&l_dps_lbl, cw - pad_x - half_w, label_y, &b_muted, &text_shadow, s);
 
                 let dmg_str = format_thousands(snap.player_damage);
-                let (l_dmg_val, _, _) = self.layout(&dmg_str, &fmt_val_dmg, half_w + 16.0 * s, 26.0 * s)?;
+                let (l_dmg_val, _, _) = self.layout(&dmg_str, &fmts.val_dmg, half_w + 16.0 * s, 26.0 * s)?;
                 self.draw_text(&l_dmg_val, pad_x, val_y, &b_parchment, &text_shadow, s);
 
                 let dps_str = format_thousands(snap.dps);
-                let (l_dps_val, _, _) = self.layout(&dps_str, &fmt_val_dps, half_w + 16.0 * s, 26.0 * s)?;
+                let (l_dps_val, _, _) = self.layout(&dps_str, &fmts.val_dps, half_w + 16.0 * s, 26.0 * s)?;
                 self.draw_text(&l_dps_val, cw - pad_x - half_w - 16.0 * s, val_y, &b_gold, &text_shadow, s);
 
                 // Row 3: Max single hit + hits
                 let max_str = format!("最高单次 {}", format_thousands(snap.max_hit));
                 let hits_str = format!("{}击", snap.hits);
-                let (l_max, _, _) = self.layout(&max_str, &fmt_label, inner_w * 0.7, 16.0 * s)?;
+                let (l_max, _, _) = self.layout(&max_str, &fmts.label, inner_w * 0.7, 16.0 * s)?;
                 self.draw_text(&l_max, pad_x, sub_y, &b_subtle, &text_shadow, s);
-                let (l_hits, _, _) = self.layout(&hits_str, &fmt_label_right, inner_w * 0.35, 16.0 * s)?;
+                let (l_hits, _, _) = self.layout(&hits_str, &fmts.label_right, inner_w * 0.35, 16.0 * s)?;
                 self.draw_text(&l_hits, cw - pad_x - inner_w * 0.35, sub_y, &b_subtle, &text_shadow, s);
 
                 if has_share {
@@ -856,8 +905,23 @@ impl Renderer {
                         "敌方总掉血 {} · 本人占比 {share:.1}%",
                         format_thousands(snap.total_enemy_damage)
                     );
-                    let (l_share, _, _) = self.layout(&share_str, &fmt_label, inner_w, 16.0 * s)?;
+                    let (l_share, _, _) = self.layout(&share_str, &fmts.label, inner_w, 16.0 * s)?;
                     self.draw_text(&l_share, pad_x, share_y, &b_muted, &text_shadow, s);
+                }
+            }
+
+            if has_meta {
+                if snap.run_player_damage > 0 {
+                    let run_lbl = if coop_mode { "本人累计" } else { "本局累计" };
+                    let run_str = format!("{run_lbl} {}", format_thousands(snap.run_player_damage));
+                    let (l_run, _, _) = self.layout(&run_str, &fmts.label, inner_w * 0.62, 16.0 * s)?;
+                    self.draw_text(&l_run, pad_x, meta_y, &b_muted, &text_shadow, s);
+                }
+                if snap.taken_damage > 0 {
+                    let taken_brush = self.brush(rgba(218, 128, 118, 0.90))?;
+                    let taken_str = format!("承伤 {}", format_thousands(snap.taken_damage));
+                    let (l_taken, _, _) = self.layout(&taken_str, &fmts.label_right, inner_w * 0.45, 16.0 * s)?;
+                    self.draw_text(&l_taken, cw - pad_x - inner_w * 0.45, meta_y, &taken_brush, &text_shadow, s);
                 }
             }
 
@@ -882,11 +946,11 @@ impl Renderer {
                 } else {
                     format!("HP {}", format_thousands(t.hp.max(0) as u64))
                 };
-                let (l_hp, hp_w, _) = self.layout(&hp_str, &fmt_hp, 128.0 * s, 20.0 * s)?;
+                let (l_hp, hp_w, _) = self.layout(&hp_str, &fmts.hp, 128.0 * s, 20.0 * s)?;
                 self.draw_text(&l_hp, cw - pad_x - 128.0 * s, t_header_y, &b_muted, &text_shadow, s);
 
                 let name_max_w = (inner_w - 14.0 * s - hp_w - 8.0 * s).max(50.0);
-                let (l_name, _, _) = self.layout(&t.name, &fmt_target_name, name_max_w, 20.0 * s)?;
+                let (l_name, _, _) = self.layout(&t.name, &fmts.target_name, name_max_w, 20.0 * s)?;
                 self.draw_text(&l_name, pad_x + 12.0 * s, t_header_y, &b_parchment, &text_shadow, s);
 
                 // Crimson HP Bar
@@ -943,7 +1007,7 @@ impl Renderer {
                     } else {
                         (t.poise_cur_tenths as f32 / t.poise_max_tenths as f32).clamp(0.0, 1.0)
                     };
-                    let (l_plbl, _, _) = self.layout("韧性", &fmt_gauge_lbl, 60.0 * s, 15.0 * s)?;
+                    let (l_plbl, _, _) = self.layout("韧性", &fmts.gauge_lbl, 60.0 * s, 15.0 * s)?;
                     self.draw_text(&l_plbl, pad_x, poise_row_y, &b_gold, &text_shadow, s);
 
                     let (poise_text, val_brush) = if is_broken {
@@ -962,7 +1026,7 @@ impl Renderer {
                         };
                         (txt, self.brush(rgba(232, 220, 194, 0.96))?)
                     };
-                    let (l_pval, _, _) = self.layout(&poise_text, &fmt_gauge_val, inner_w - 50.0 * s, 15.0 * s)?;
+                    let (l_pval, _, _) = self.layout(&poise_text, &fmts.gauge_val, inner_w - 50.0 * s, 15.0 * s)?;
                     self.draw_text(&l_pval, pad_x + 50.0 * s, poise_row_y, &val_brush, &text_shadow, s);
 
                     let p_fill = if is_broken {
@@ -1015,7 +1079,7 @@ impl Renderer {
                     } else {
                         "最弱"
                     };
-                    let (l_rlbl, _, _) = self.layout(row_lbl, &fmt_label, tag_label_w, pill_h)?;
+                    let (l_rlbl, _, _) = self.layout(row_lbl, &fmts.label, tag_label_w, pill_h)?;
                     self.draw_text(&l_rlbl, pad_x, weak_row_y + 1.5 * s, &b_gold, &text_shadow, s);
                     for pill in &weak_pills {
                         let py = weak_row_y + pill.y_offset;
@@ -1036,14 +1100,14 @@ impl Renderer {
                             self.dc_rt.FillRoundedRectangle(&rect, &p_bg);
                             self.dc_rt.DrawRoundedRectangle(&rect, &p_bd, 0.9 * s, None);
                         }
-                        let (l_p, _, _) = self.layout(&pill.text, &fmt_pill, pill.w, pill_h)?;
+                        let (l_p, _, _) = self.layout(&pill.text, &fmts.pill, pill.w, pill_h)?;
                         self.draw_text(&l_p, pill.x + pill_pad_x, py, &p_fg, &text_shadow, s);
                     }
                 }
 
                 // High resist row
                 if resist_row_h > 0.0 {
-                    let (l_rlbl, _, _) = self.layout("高抗", &fmt_label, tag_label_w, pill_h)?;
+                    let (l_rlbl, _, _) = self.layout("高抗", &fmts.label, tag_label_w, pill_h)?;
                     self.draw_text(&l_rlbl, pad_x, resist_row_y + 1.5 * s, &b_subtle, &text_shadow, s);
                     for pill in &resist_pills {
                         let py = resist_row_y + pill.y_offset;
@@ -1064,19 +1128,19 @@ impl Renderer {
                             self.dc_rt.FillRoundedRectangle(&rect, &p_bg);
                             self.dc_rt.DrawRoundedRectangle(&rect, &p_bd, 0.8 * s, None);
                         }
-                        let (l_p, _, _) = self.layout(&pill.text, &fmt_pill, pill.w, pill_h)?;
+                        let (l_p, _, _) = self.layout(&pill.text, &fmts.pill, pill.w, pill_h)?;
                         self.draw_text(&l_p, pill.x + pill_pad_x, py, &p_fg, &text_shadow, s);
                     }
                 }
 
                 // Status row
                 if !status_items.is_empty() {
-                    let (l_slbl, _, _) = self.layout("异常", &fmt_label, tag_label_w, 18.0 * s)?;
+                    let (l_slbl, _, _) = self.layout("异常", &fmts.label, tag_label_w, 18.0 * s)?;
                     self.draw_text(&l_slbl, pad_x, status_row_y, &b_subtle, &text_shadow, s);
                     let mut sx = pills_start_x;
                     for (idx, (txt, rgb, _is_vuln)) in status_items.iter().enumerate() {
                         let label = if idx > 0 { format!("· {txt}") } else { txt.clone() };
-                        let (l_st, sw, _) = self.layout(&label, &fmt_label, pills_max_x - sx, 18.0 * s)?;
+                        let (l_st, sw, _) = self.layout(&label, &fmts.label, pills_max_x - sx, 18.0 * s)?;
                         if sx + sw > pills_max_x + 2.0 {
                             break;
                         }
@@ -1101,11 +1165,11 @@ impl Renderer {
                         let lbl_brush = self.brush(rgba(rgb.0, rgb.1, rgb.2, lbl_alpha))?;
                         let val_brush = if active { &b_parchment } else { &b_muted };
 
-                        let (l_glbl, _, _) = self.layout(&g.label, &fmt_gauge_lbl, 52.0 * s, 15.0 * s)?;
+                        let (l_glbl, _, _) = self.layout(&g.label, &fmts.gauge_lbl, 52.0 * s, 15.0 * s)?;
                         self.draw_text(&l_glbl, cx, cy, &lbl_brush, &text_shadow, s);
 
                         let val_txt = format!("{}/{}", g.buildup, g.max);
-                        let (l_gval, _, _) = self.layout(&val_txt, &fmt_gauge_val, gauge_cell_w - 42.0 * s, 15.0 * s)?;
+                        let (l_gval, _, _) = self.layout(&val_txt, &fmts.gauge_val, gauge_cell_w - 42.0 * s, 15.0 * s)?;
                         self.draw_text(&l_gval, cx + 42.0 * s, cy, val_brush, &text_shadow, s);
 
                         let bar_top = cy + 15.5 * s;
@@ -1206,7 +1270,7 @@ fn run_loop() {
         let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 
-    let renderer = match Renderer::new() {
+    let mut renderer = match Renderer::new() {
         Ok(r) => {
             crate::emit_log("overlay_init ok".to_string());
             r

@@ -291,6 +291,9 @@ struct LastCombatSummary {
     dps: u64,
     max_hit: u64,
     hits: u32,
+    taken_damage: u64,
+    taken_hits: u32,
+    run_player_damage: u64,
     duration_ms: u64,
     finished_at_ms: u64,
     party_rows: Vec<PlayerHudRow>,
@@ -307,6 +310,7 @@ struct CombatSession {
     start_ms: Option<u64>,
     end_ms: Option<u64>,
     pending_flush_at_ms: Option<u64>,
+    saw_combat: bool,
     cleared: bool,
     player_damage: u64,
     other_enemy_damage: u64,
@@ -339,6 +343,7 @@ impl CombatSession {
             start_ms,
             end_ms: None,
             pending_flush_at_ms: None,
+            saw_combat: false,
             cleared: false,
             player_damage: 0,
             other_enemy_damage: 0,
@@ -424,11 +429,10 @@ impl CombatSession {
     fn apply_enemy_samples(
         &mut self,
         local_sel: Option<u32>,
-        teammate_selectors: &[u32],
+        _teammate_selectors: &[u32],
         summon_selectors: &[u32],
         samples: &[EnemySample],
     ) {
-        let two_player_no_summon = teammate_selectors.len() == 1 && summon_selectors.is_empty();
         for &sample in samples {
             let hp = sample.hp.max(0);
             let Some(prev_hp) = self.enemy_hp.insert(sample.selector, hp) else {
@@ -451,14 +455,11 @@ impl CombatSession {
                 self.unattributed_damage = self.unattributed_damage.saturating_add(delta - absorbed);
                 continue;
             }
-            // Unknown / unsynced last_hit_by (u32::MAX or host-synced HP update on Guest)
+            // Unknown / unsynced last_hit_by (u32::MAX, DoT, or host-synced HP update on Guest)
             let local_absorbed = delta.min(self.local_unmatched_hit_dmg);
             self.local_unmatched_hit_dmg -= local_absorbed;
             let rem = delta - local_absorbed;
             if rem > 0 {
-                if two_player_no_summon && rem >= 40 && self.credit_teammate(teammate_selectors[0], rem) {
-                    continue;
-                }
                 if let Some(fb) = sample.fallback_attacker
                     && rem >= 20
                     && self.credit_teammate(fb, rem)
@@ -552,7 +553,12 @@ impl CombatSession {
         rows
     }
 
-    fn finalize(self, fallback_end_ms: u64, finished_at_ms: u64) -> (FinishedReport, LastCombatSummary) {
+    fn finalize(
+        self,
+        fallback_end_ms: u64,
+        finished_at_ms: u64,
+        run_player_damage: u64,
+    ) -> (FinishedReport, LastCombatSummary) {
         let end_ms = self.end_ms.unwrap_or(fallback_end_ms);
         let start_ms = self.start_ms.unwrap_or(end_ms);
         let duration_ms = end_ms.saturating_sub(start_ms);
@@ -651,6 +657,9 @@ impl CombatSession {
             dps: if coop_mode { team_dps } else { local_dps },
             max_hit,
             hits: self.player_hits,
+            taken_damage: self.player_taken_damage,
+            taken_hits: self.player_taken_hits,
+            run_player_damage,
             duration_ms,
             finished_at_ms,
             party_rows,
@@ -668,6 +677,7 @@ struct MeterState {
     in_run: bool,
     hud_visible: bool,
     fight_index: u32,
+    run_total_damage: u64,
     active: Option<CombatSession>,
     last_finished: Option<LastCombatSummary>,
     cached_local_player: Option<(u32, String)>,
@@ -686,6 +696,7 @@ impl Default for MeterState {
             in_run: false,
             hud_visible: true,
             fight_index: 0,
+            run_total_damage: 0,
             active: None,
             last_finished: None,
             cached_local_player: None,
@@ -699,9 +710,14 @@ impl Default for MeterState {
 }
 
 impl MeterState {
+    fn finalize_session(&mut self, session: CombatSession, end_ms: u64) -> (FinishedReport, LastCombatSummary) {
+        self.run_total_damage = self.run_total_damage.saturating_add(session.player_damage);
+        session.finalize(end_ms, end_ms, self.run_total_damage)
+    }
+
     fn on_run_start(&mut self) -> Option<FinishedReport> {
         let report = self.active.take().filter(|s| s.cleared).map(|s| {
-            let (rep, sum) = s.finalize(self.last_uptime_ms, self.last_uptime_ms);
+            let (rep, sum) = self.finalize_session(s, self.last_uptime_ms);
             self.last_finished = Some(sum);
             rep
         });
@@ -710,6 +726,7 @@ impl MeterState {
         }
         self.in_run = true;
         self.fight_index = 0;
+        self.run_total_damage = 0;
         self.cached_target = None;
         self.last_diag_key = None;
         self.last_none_sig = None;
@@ -722,7 +739,7 @@ impl MeterState {
             return None;
         }
         let flushed = self.active.take().filter(|s| s.cleared).map(|s| {
-            let (rep, _) = s.finalize(self.last_uptime_ms, self.last_uptime_ms);
+            let (rep, _) = self.finalize_session(s, self.last_uptime_ms);
             rep
         });
         self.in_run = ctx.snapshot.active != 0;
@@ -760,33 +777,56 @@ impl MeterState {
         if hit.target_is_player != 0 {
             s.player_taken_damage = s.player_taken_damage.saturating_add(hit.damage as u64);
             s.player_taken_hits = s.player_taken_hits.saturating_add(1);
-        } else if hit.attacker_is_player != 0 {
-            let dmg = hit.damage as u64;
-            s.player_damage = s.player_damage.saturating_add(dmg);
-            s.player_hits = s.player_hits.saturating_add(1);
-            s.max_player_hit = s.max_player_hit.max(hit.damage);
-            s.local_unmatched_hit_dmg = s.local_unmatched_hit_dmg.saturating_add(dmg);
-            let (sel, name) = self
-                .cached_local_player
-                .clone()
-                .unwrap_or((u32::MAX, "我".to_string()));
-            let idx = s.ensure_local_slot(sel, name);
-            s.players[idx].damage = s.players[idx].damage.saturating_add(dmg);
-            s.players[idx].hits = s.players[idx].hits.saturating_add(1);
-            s.players[idx].max_hit = s.players[idx].max_hit.max(dmg);
         } else {
-            let dmg = hit.damage as u64;
-            s.other_enemy_damage = s.other_enemy_damage.saturating_add(dmg);
-            s.other_unmatched_hit_dmg = s.other_unmatched_hit_dmg.saturating_add(dmg);
+            if s.start_ms.is_none() && self.last_uptime_ms > 0 {
+                s.start_ms = Some(self.last_uptime_ms);
+            }
+            if hit.attacker_is_player != 0 {
+                let dmg = hit.damage as u64;
+                s.player_damage = s.player_damage.saturating_add(dmg);
+                s.player_hits = s.player_hits.saturating_add(1);
+                s.max_player_hit = s.max_player_hit.max(hit.damage);
+                s.local_unmatched_hit_dmg = s.local_unmatched_hit_dmg.saturating_add(dmg);
+                let (sel, name) = self
+                    .cached_local_player
+                    .clone()
+                    .unwrap_or((u32::MAX, "我".to_string()));
+                let idx = s.ensure_local_slot(sel, name);
+                s.players[idx].damage = s.players[idx].damage.saturating_add(dmg);
+                s.players[idx].hits = s.players[idx].hits.saturating_add(1);
+                s.players[idx].max_hit = s.players[idx].max_hit.max(dmg);
+            } else {
+                let dmg = hit.damage as u64;
+                s.other_enemy_damage = s.other_enemy_damage.saturating_add(dmg);
+                s.other_unmatched_hit_dmg = s.other_unmatched_hit_dmg.saturating_add(dmg);
+            }
         }
     }
 
     fn on_tick(&mut self, ctx: &TowerTickContext) -> Option<FinishedReport> {
         self.last_uptime_ms = ctx.uptime_ms;
         self.in_run = ctx.snapshot.active != 0;
+        if ctx.snapshot.active != 0 && ctx.snapshot.in_combat != 0 && self.active.is_none() {
+            self.fight_index = self.fight_index.saturating_add(1);
+            self.last_finished = None;
+            self.last_diag_key = None;
+            self.last_none_sig = None;
+            self.active = Some(CombatSession::new(
+                self.fight_index,
+                ctx.snapshot.act,
+                0,
+                ctx.snapshot.node_id,
+                None,
+                self.cached_local_player.as_ref(),
+                &self.cached_teammates,
+            ));
+        }
         let flush_now = match self.active.as_mut() {
             Some(s) => {
-                if s.start_ms.is_none() {
+                if ctx.snapshot.in_combat != 0 {
+                    s.saw_combat = true;
+                }
+                if s.start_ms.is_none() && s.total_all_damage() > 0 {
                     s.start_ms = Some(ctx.uptime_ms);
                 }
                 if s.cleared {
@@ -801,7 +841,8 @@ impl MeterState {
                     }
                 } else {
                     ctx.snapshot.active == 0
-                        || (ctx.snapshot.in_combat == 0 && ctx.snapshot.player_hp <= 0)
+                        || (ctx.snapshot.in_combat == 0
+                            && (ctx.snapshot.player_hp <= 0 || s.saw_combat))
                 }
             }
             None => false,
@@ -811,13 +852,13 @@ impl MeterState {
         }
         let mut session = self.active.take()?;
         if session.cleared {
-            let (rep, sum) = session.finalize(ctx.uptime_ms, ctx.uptime_ms);
+            let (rep, sum) = self.finalize_session(session, ctx.uptime_ms);
             self.last_finished = Some(sum);
             return Some(rep);
         }
         session.end_ms = Some(ctx.uptime_ms);
         if session.total_all_damage() > 0 {
-            let (rep, sum) = session.finalize(ctx.uptime_ms, ctx.uptime_ms);
+            let (rep, sum) = self.finalize_session(session, ctx.uptime_ms);
             self.last_finished = Some(sum);
             Some(rep)
         } else {
@@ -854,6 +895,9 @@ impl MeterState {
             let local_sel = poll.local_player.as_ref().map(|(sel, _)| *sel);
             let mate_sels: Vec<u32> = poll.teammates.iter().map(|(sel, _)| *sel).collect();
             s.apply_enemy_samples(local_sel, &mate_sels, &poll.summon_selectors, &poll.enemy_samples);
+            if s.start_ms.is_none() && s.total_all_damage() > 0 && self.last_uptime_ms > 0 {
+                s.start_ms = Some(self.last_uptime_ms);
+            }
         }
 
         if let Some(res) = poll.target.filter(|t| t.is_locked) {
@@ -932,6 +976,7 @@ impl MeterState {
                 uptime_ms
             };
             let dur_ms = now.saturating_sub(s.start_ms.unwrap_or(now));
+            let display_dur_ms = (dur_ms / 100) * 100;
             let party_rows = s.build_party_rows(now);
             let coop = party_rows.len() > 1;
             let total_all = s.total_all_damage();
@@ -957,7 +1002,10 @@ impl MeterState {
                 dps: if coop { team_dps } else { s.live_dps(now) },
                 max_hit: s.max_player_hit.max(0) as u64,
                 hits: s.player_hits,
-                duration_ms: dur_ms,
+                taken_damage: s.player_taken_damage,
+                taken_hits: s.player_taken_hits,
+                run_player_damage: self.run_total_damage.saturating_add(s.player_damage),
+                duration_ms: display_dur_ms,
                 party_rows,
                 target,
             };
@@ -981,6 +1029,9 @@ impl MeterState {
                 dps: last.dps,
                 max_hit: last.max_hit,
                 hits: last.hits,
+                taken_damage: last.taken_damage,
+                taken_hits: last.taken_hits,
+                run_player_damage: last.run_player_damage,
                 duration_ms: last.duration_ms,
                 party_rows: last.party_rows.clone(),
                 target,
@@ -992,6 +1043,7 @@ impl MeterState {
                 visible: true,
                 in_combat: false,
                 header_label: "目标侦测".to_string(),
+                run_player_damage: self.run_total_damage,
                 target: Some(t),
                 ..Default::default()
             };
@@ -1992,7 +2044,7 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
 
     let desc = TowerModDesc {
         id: c"community.combat_damage".as_ptr(),
-        version: c"1.4.1".as_ptr(),
+        version: c"1.4.2".as_ptr(),
         name: c"弱点侦测 & 伤害统计（Demo）".as_ptr(),
         author: c"蓝波大人".as_ptr(),
         scope: SCOPE_CLIENT_ONLY,
@@ -2022,7 +2074,7 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
 
     (api_ref.log_message)(
         handle,
-        c"loaded v1.4.1 (v145 compatible + lock-on target poise + status gauges + Seamless Co-op DPS + pointer hardened)"
+        c"loaded v1.4.2 (v145 compatible + event/resume fallback + first-hit DPS clock + DWrite cache + run total & taken)"
             .as_ptr(),
     );
     TOWER_OK
@@ -2221,7 +2273,7 @@ mod tests {
             s.other_enemy_damage = other_dmg;
             s.player_hits = u32::from(player_dmg > 0);
             s.max_player_hit = player_dmg as i32;
-            let (report, _) = s.finalize(6_000, 6_000);
+            let (report, _) = s.finalize(6_000, 6_000, player_dmg);
             for kw in sticky_or_warning {
                 assert!(
                     !report.banner.contains(kw),
@@ -2509,7 +2561,8 @@ mod tests {
         assert_eq!(hud.party_rows[2].damage, 4_000);
         assert_eq!(hud.party_rows[2].share_pct, 20);
 
-        // Case B: 2-player Guest where Host syncs HP without last_hit_by (u32::MAX)
+        // Case B: 2-player Guest where Host syncs HP without last_hit_by (u32::MAX):
+        // proximity/bullet fallback credits teammate, while truly unattributed DoT goes to 骨灰/异常 (not teammate)
         let mut guest2 = MeterState::default();
         guest2.on_room_enter(&room_ctx(1, 3, 1, 0));
         guest2.on_tick(&tick_ctx(1_000, 1, 1, 1000));
@@ -2532,18 +2585,29 @@ mod tests {
             fe_ok: true,
             local_player: Some((0x1111, "客机".into())),
             teammates: vec![(0x2222, "房主".into())],
-            enemy_samples: vec![sample(0x8001, 1_500, u32::MAX, None)],
+            enemy_samples: vec![sample(0x8001, 3_000, u32::MAX, Some(0x2222))],
+            ..Default::default()
+        });
+        // Unattributed status/bleed tick with fallback_attacker = None must NOT be falsely credited to teammate
+        guest2.apply_world_poll(LiveWorldPoll {
+            world_ok: true,
+            fe_ok: true,
+            local_player: Some((0x1111, "客机".into())),
+            teammates: vec![(0x2222, "房主".into())],
+            enemy_samples: vec![sample(0x8001, 2_200, u32::MAX, None)],
             ..Default::default()
         });
 
         let ghud2 = guest2.build_hud_snapshot(6_000);
-        assert_eq!(ghud2.other_enemy_damage, 0);
-        assert_eq!(ghud2.total_enemy_damage, 3_500);
-        assert_eq!(ghud2.party_rows.len(), 2);
-        assert_eq!(ghud2.party_rows[0].name, "房主");
-        assert_eq!(ghud2.party_rows[0].damage, 2_000);
-        assert_eq!(ghud2.party_rows[1].name, "客机");
-        assert_eq!(ghud2.party_rows[1].damage, 1_500);
+        assert_eq!(ghud2.other_enemy_damage, 800);
+        assert_eq!(ghud2.total_enemy_damage, 2_800);
+        assert_eq!(ghud2.party_rows.len(), 3);
+        assert_eq!(ghud2.party_rows[0].name, "客机");
+        assert_eq!(ghud2.party_rows[0].damage, 1_500);
+        assert_eq!(ghud2.party_rows[1].name, "骨灰/异常");
+        assert_eq!(ghud2.party_rows[1].damage, 800);
+        assert_eq!(ghud2.party_rows[2].name, "房主");
+        assert_eq!(ghud2.party_rows[2].damage, 500);
 
         // Case C: 3-player Guest where last_hit_by is u32::MAX and fallback_attacker resolves 0x3333
         let mut guest3 = MeterState::default();
@@ -2688,5 +2752,63 @@ mod tests {
         let broken_hud = build_target_hud_info("失衡Boss".into(), true, &broken_profile);
         assert!(broken_hud.poise_broken);
         assert_eq!(broken_hud.poise_cur_tenths, 0);
+    }
+
+    #[test]
+    fn event_or_resume_combat_starts_on_tick_and_clock_waits_for_first_hit() {
+        let mut meter = MeterState::default();
+        meter.on_run_start();
+
+        // Resumed / event room without on_room_enter: in_combat=1 creates fallback session on_tick
+        assert!(meter.on_tick(&tick_ctx(1_000, 1, 1, 1000)).is_none());
+        assert!(meter.active.is_some());
+
+        // 10s of buffing / walking before first hit: clock stays at 00:00.0
+        assert!(meter.on_tick(&tick_ctx(11_000, 1, 1, 1000)).is_none());
+        let pre_hit = meter.build_hud_snapshot(11_000);
+        assert_eq!(pre_hit.duration_ms, 0);
+        assert_eq!(pre_hit.dps, 0);
+
+        // First hit + player taken damage
+        meter.on_damage_hit(&TowerHitContext {
+            target_is_player: 0,
+            attacker_is_player: 1,
+            damage: 5_000,
+            hp_before: 10_000,
+        });
+        meter.on_damage_hit(&TowerHitContext {
+            target_is_player: 1,
+            attacker_is_player: 0,
+            damage: 320,
+            hp_before: 1000,
+        });
+
+        let mid = meter.build_hud_snapshot(16_080);
+        assert_eq!(mid.duration_ms, 5_000);
+        assert_eq!(mid.player_damage, 5_000);
+        assert_eq!(mid.run_player_damage, 5_000);
+        assert_eq!(mid.taken_damage, 320);
+
+        // Event fight clears (on_room_clear + grace tick): flushes cleanly and accumulates run_player_damage
+        meter.on_room_clear(&room_ctx(1, 5, 0, 1));
+        assert!(meter.on_tick(&tick_ctx(16_000, 1, 0, 680)).is_none());
+        let report = meter
+            .on_tick(&tick_ctx(16_120, 1, 0, 680))
+            .expect("fallback fight should flush after grace window");
+        assert!(report.banner.contains("第1幕·战斗 #1"));
+        assert!(report.banner.contains("秒伤 1,000"));
+
+        // Second fight accumulates onto run_player_damage
+        meter.on_room_enter(&room_ctx(1, 6, 2, 0));
+        meter.on_tick(&tick_ctx(20_000, 1, 1, 680));
+        meter.on_damage_hit(&TowerHitContext {
+            target_is_player: 0,
+            attacker_is_player: 1,
+            damage: 2_500,
+            hp_before: 2_500,
+        });
+        let second = meter.build_hud_snapshot(21_000);
+        assert_eq!(second.player_damage, 2_500);
+        assert_eq!(second.run_player_damage, 7_500);
     }
 }
