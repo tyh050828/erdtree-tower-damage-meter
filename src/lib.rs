@@ -5,19 +5,21 @@
 mod overlay;
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::{CString, c_char};
+use std::ffi::{CString, c_char, c_void};
 use std::mem::offset_of;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use eldenring::cs::{
-    CSBulletManager, CSFeManHudState, CSFeManImp, ChrIns, ChrInsModuleContainer, FieldInsHandle,
-    FieldInsType, MenuString, NpcParam, PlayerGameData, PlayerIns, SoloParamRepository,
-    WorldChrMan,
+    CSBulletManager, CSFeManHudState, CSFeManImp, CSSessionManager, ChrIns, ChrInsModuleContainer,
+    FieldInsHandle, FieldInsType, MenuString, NpcParam, PlayerGameData, PlayerIns,
+    PlayerNetworkSession, SessionManagerPlayerEntryBase, SoloParamRepository, WorldChrMan,
 };
 use eldenring::dltx::DLString;
 use fromsoftware_shared::FromStatic;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::core::{s, w};
 
 use overlay::{HudSnapshot, PlayerHudRow, StatusGaugeHud, TargetHudInfo};
 
@@ -222,6 +224,14 @@ struct EnemySample {
     fallback_attacker: Option<u32>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PolledPlayer {
+    selector: u32,
+    name: String,
+    level: Option<u32>,
+    ping_ms: Option<u32>,
+}
+
 #[derive(Debug, Clone)]
 struct LiveWorldPoll {
     world_ok: bool,
@@ -236,8 +246,8 @@ struct LiveWorldPoll {
     locked_handle_raw: u32,
     boss_slots: usize,
     tag_slots: usize,
-    local_player: Option<(u32, String)>,
-    teammates: Vec<(u32, String)>,
+    local_player: Option<PolledPlayer>,
+    teammates: Vec<PolledPlayer>,
     summon_selectors: Vec<u32>,
     enemy_samples: Vec<EnemySample>,
     target: Option<ResolvedTarget>,
@@ -278,6 +288,8 @@ struct PlayerCombatStats {
     selector: u32,
     name: String,
     is_local: bool,
+    level: Option<u32>,
+    ping_ms: Option<u32>,
     color_idx: u8,
     damage: u64,
     hits: u32,
@@ -332,8 +344,8 @@ impl CombatSession {
         room_kind: u8,
         node_id: u32,
         start_ms: Option<u64>,
-        local_player: Option<&(u32, String)>,
-        teammates: &[(u32, String)],
+        local_player: Option<&PolledPlayer>,
+        teammates: &[PolledPlayer],
     ) -> Self {
         let mut s = Self {
             fight_index,
@@ -361,7 +373,12 @@ impl CombatSession {
         s
     }
 
-    fn ensure_local_slot(&mut self, selector: u32, name: String) -> usize {
+    fn ensure_local_slot(
+        &mut self,
+        selector: u32,
+        name: String,
+        level: Option<u32>,
+    ) -> usize {
         if let Some(idx) = self.players.iter().position(|p| p.is_local) {
             if self.players[idx].selector == u32::MAX && selector != u32::MAX {
                 self.players[idx].selector = selector;
@@ -369,12 +386,17 @@ impl CombatSession {
             if !name.is_empty() && name != "我" {
                 self.players[idx].name = name;
             }
+            if level.is_some() {
+                self.players[idx].level = level;
+            }
             return idx;
         }
         self.players.push(PlayerCombatStats {
             selector,
             name: if name.is_empty() { "我".into() } else { name },
             is_local: true,
+            level,
+            ping_ms: None,
             color_idx: 0,
             damage: 0,
             hits: 0,
@@ -383,22 +405,28 @@ impl CombatSession {
         self.players.len() - 1
     }
 
-    fn sync_players(&mut self, local_player: Option<&(u32, String)>, teammates: &[(u32, String)]) {
-        if let Some((sel, name)) = local_player {
-            self.ensure_local_slot(*sel, name.clone());
+    fn sync_players(&mut self, local_player: Option<&PolledPlayer>, teammates: &[PolledPlayer]) {
+        if let Some(local) = local_player {
+            self.ensure_local_slot(local.selector, local.name.clone(), local.level);
         }
-        for (sel, name) in teammates {
-            if let Some(p) = self.players.iter_mut().find(|p| p.selector == *sel) {
-                if !name.is_empty() && !name.starts_with("队友") {
-                    p.name = name.clone();
+        for mate in teammates {
+            if let Some(p) = self.players.iter_mut().find(|p| p.selector == mate.selector) {
+                if !mate.name.is_empty() && !mate.name.starts_with("队友") {
+                    p.name = mate.name.clone();
                 }
+                if mate.level.is_some() {
+                    p.level = mate.level;
+                }
+                p.ping_ms = mate.ping_ms;
             } else {
                 let next_color = (self.players.iter().filter(|p| !p.is_local).count() + 1)
                     .min(4) as u8;
                 self.players.push(PlayerCombatStats {
-                    selector: *sel,
-                    name: name.clone(),
+                    selector: mate.selector,
+                    name: mate.name.clone(),
                     is_local: false,
+                    level: mate.level,
+                    ping_ms: mate.ping_ms,
                     color_idx: next_color,
                     damage: 0,
                     hits: 0,
@@ -519,6 +547,8 @@ impl CombatSession {
                 PlayerHudRow {
                     name: p.name.clone(),
                     is_local: p.is_local,
+                    level: p.level,
+                    ping_ms: p.ping_ms,
                     damage: p.damage,
                     dps,
                     share_pct,
@@ -537,6 +567,8 @@ impl CombatSession {
             rows.push(PlayerHudRow {
                 name: "骨灰/异常".to_string(),
                 is_local: false,
+                level: None,
+                ping_ms: None,
                 damage: other,
                 dps,
                 share_pct,
@@ -680,8 +712,8 @@ struct MeterState {
     run_total_damage: u64,
     active: Option<CombatSession>,
     last_finished: Option<LastCombatSummary>,
-    cached_local_player: Option<(u32, String)>,
-    cached_teammates: Vec<(u32, String)>,
+    cached_local_player: Option<PolledPlayer>,
+    cached_teammates: Vec<PolledPlayer>,
     cached_target: Option<TargetHudInfo>,
     last_diag_key: Option<(u32, i32, u8)>,
     last_none_sig: Option<(bool, bool, bool, bool, usize, usize, Option<String>)>,
@@ -787,11 +819,11 @@ impl MeterState {
                 s.player_hits = s.player_hits.saturating_add(1);
                 s.max_player_hit = s.max_player_hit.max(hit.damage);
                 s.local_unmatched_hit_dmg = s.local_unmatched_hit_dmg.saturating_add(dmg);
-                let (sel, name) = self
-                    .cached_local_player
-                    .clone()
-                    .unwrap_or((u32::MAX, "我".to_string()));
-                let idx = s.ensure_local_slot(sel, name);
+                let (sel, name, level) = self.cached_local_player.as_ref().map_or_else(
+                    || (u32::MAX, "我".to_string(), None),
+                    |p| (p.selector, p.name.clone(), p.level),
+                );
+                let idx = s.ensure_local_slot(sel, name, level);
                 s.players[idx].damage = s.players[idx].damage.saturating_add(dmg);
                 s.players[idx].hits = s.players[idx].hits.saturating_add(1);
                 s.players[idx].max_hit = s.players[idx].max_hit.max(dmg);
@@ -875,16 +907,27 @@ impl MeterState {
         self.cached_teammates = poll.teammates.clone();
 
         if !poll.teammates.is_empty() {
-            let mut roster: Vec<(u32, String)> = Vec::with_capacity(1 + poll.teammates.len());
+            let mut roster_key: Vec<(u32, String)> = Vec::with_capacity(1 + poll.teammates.len());
+            let mut roster_players: Vec<&PolledPlayer> = Vec::with_capacity(1 + poll.teammates.len());
             if let Some(local) = &poll.local_player {
-                roster.push(local.clone());
+                roster_key.push((local.selector, local.name.clone()));
+                roster_players.push(local);
             }
-            roster.extend(poll.teammates.iter().cloned());
-            if self.last_roster_key != roster {
-                self.last_roster_key = roster.clone();
-                let desc: Vec<String> = roster
+            for mate in &poll.teammates {
+                roster_key.push((mate.selector, mate.name.clone()));
+                roster_players.push(mate);
+            }
+            if self.last_roster_key != roster_key {
+                self.last_roster_key = roster_key;
+                let desc: Vec<String> = roster_players
                     .iter()
-                    .map(|(sel, n)| format!("{n}(0x{sel:08x})"))
+                    .map(|p| {
+                        let lv = p.level.map_or_else(|| "-".to_string(), |v| v.to_string());
+                        let ping = p
+                            .ping_ms
+                            .map_or_else(|| "-".to_string(), |v| format!("{v}ms"));
+                        format!("{}(0x{:08x},lv={lv},ping={ping})", p.name, p.selector)
+                    })
                     .collect();
                 logs.push(format!("party_roster players=[{}]", desc.join(", ")));
             }
@@ -892,8 +935,8 @@ impl MeterState {
 
         if let Some(s) = self.active.as_mut() {
             s.sync_players(poll.local_player.as_ref(), &poll.teammates);
-            let local_sel = poll.local_player.as_ref().map(|(sel, _)| *sel);
-            let mate_sels: Vec<u32> = poll.teammates.iter().map(|(sel, _)| *sel).collect();
+            let local_sel = poll.local_player.as_ref().map(|p| p.selector);
+            let mate_sels: Vec<u32> = poll.teammates.iter().map(|p| p.selector).collect();
             s.apply_enemy_samples(local_sel, &mate_sels, &poll.summon_selectors, &poll.enemy_samples);
             if s.start_ms.is_none() && s.total_all_damage() > 0 && self.last_uptime_ms > 0 {
                 s.start_ms = Some(self.last_uptime_ms);
@@ -1316,6 +1359,180 @@ fn safe_read_player_game_name(player: &PlayerIns) -> Option<String> {
     .flatten()
 }
 
+fn safe_read_player_level(player: &PlayerIns) -> Option<u32> {
+    catch_unwind(AssertUnwindSafe(|| {
+        let pgd_ptr = player.player_game_data.as_ptr();
+        if !is_valid_user_ptr(pgd_ptr as usize) {
+            return None;
+        }
+        let lvl = unsafe { (*pgd_ptr).level };
+        (1..=9999).contains(&lvl).then_some(lvl)
+    }))
+    .ok()
+    .flatten()
+}
+
+#[inline]
+fn is_valid_steam_id64(id: u64) -> bool {
+    (id >> 52) == 0x011 && (id & 0xFFFF_FFFF) != 0
+}
+
+fn safe_read_player_steam_id(
+    player: &PlayerIns,
+    session_entries: &[(i32, u32, u64)],
+) -> Option<u64> {
+    catch_unwind(AssertUnwindSafe(|| {
+        // Layer 1: PlayerIns::session_manager_player_entry -> steam_id
+        let entry_ptr = unsafe {
+            (std::ptr::addr_of!(player.session_manager_player_entry) as *const usize)
+                .read_unaligned()
+        };
+        if is_valid_user_ptr(entry_ptr) && entry_ptr.is_multiple_of(8) {
+            let sid = unsafe {
+                ((entry_ptr + offset_of!(SessionManagerPlayerEntryBase, steam_id)) as *const u64)
+                    .read_unaligned()
+            };
+            if is_valid_steam_id64(sid) {
+                return Some(sid);
+            }
+        }
+
+        // Layer 2: PlayerIns::player_session_holder.player_network_session -> remote_identity
+        let net_ptr = unsafe {
+            (std::ptr::addr_of!(player.player_session_holder.player_network_session)
+                as *const usize)
+                .read_unaligned()
+        };
+        if is_valid_user_ptr(net_ptr) && net_ptr.is_multiple_of(8) {
+            let sid = unsafe {
+                ((net_ptr + offset_of!(PlayerNetworkSession, remote_identity)) as *const u64)
+                    .read_unaligned()
+            };
+            if is_valid_steam_id64(sid) {
+                return Some(sid);
+            }
+        }
+
+        // Layer 3: CSSessionManager::players matched by game_data_man_index / character_event_id
+        let pgd_ptr = player.player_game_data.as_ptr();
+        if is_valid_user_ptr(pgd_ptr as usize) && !session_entries.is_empty() {
+            let pgd = unsafe { &*pgd_ptr };
+            let gdi = pgd.game_data_man_index as i32;
+            let eid = pgd.character_event_id;
+            if let Some(&(_, _, sid)) = session_entries.iter().find(|&&(egdi, eeid, sid)| {
+                is_valid_steam_id64(sid)
+                    && ((egdi >= 0 && egdi == gdi) || (eid != 0 && eeid == eid))
+            }) {
+                return Some(sid);
+            }
+        }
+
+        None
+    }))
+    .ok()
+    .flatten()
+}
+
+type FnSteamNetworkingMessagesV002 = unsafe extern "C" fn() -> *mut c_void;
+type FnIdentityClear = unsafe extern "C" fn(*mut c_void);
+type FnIdentitySetSteamId64 = unsafe extern "C" fn(*mut c_void, u64);
+type FnGetSessionConnectionInfo =
+    unsafe extern "C" fn(*mut c_void, *const c_void, *mut c_void, *mut c_void) -> i32;
+
+struct SteamNetPingApi {
+    get_iface: FnSteamNetworkingMessagesV002,
+    id_clear: FnIdentityClear,
+    id_set_steam64: FnIdentitySetSteamId64,
+    get_session_info: FnGetSessionConnectionInfo,
+}
+
+static STEAM_NET_API: OnceLock<Option<SteamNetPingApi>> = OnceLock::new();
+
+fn steam_net_api() -> Option<&'static SteamNetPingApi> {
+    STEAM_NET_API
+        .get_or_init(|| unsafe {
+            let module = GetModuleHandleW(w!("steam_api64.dll")).ok()?;
+            let p_iface =
+                GetProcAddress(module, s!("SteamAPI_SteamNetworkingMessages_SteamAPI_v002"))?;
+            let p_clear = GetProcAddress(module, s!("SteamAPI_SteamNetworkingIdentity_Clear"))?;
+            let p_set =
+                GetProcAddress(module, s!("SteamAPI_SteamNetworkingIdentity_SetSteamID64"))?;
+            let p_info = GetProcAddress(
+                module,
+                s!("SteamAPI_ISteamNetworkingMessages_GetSessionConnectionInfo"),
+            )?;
+            Some(SteamNetPingApi {
+                get_iface: std::mem::transmute(p_iface),
+                id_clear: std::mem::transmute(p_clear),
+                id_set_steam64: std::mem::transmute(p_set),
+                get_session_info: std::mem::transmute(p_info),
+            })
+        })
+        .as_ref()
+}
+
+fn query_steam_ping_ms(steam_id: u64) -> Option<u32> {
+    if !is_valid_steam_id64(steam_id) {
+        return None;
+    }
+    let api = steam_net_api()?;
+    catch_unwind(AssertUnwindSafe(|| unsafe {
+        let iface = (api.get_iface)();
+        if !is_valid_user_ptr(iface as usize) {
+            return None;
+        }
+        // SteamNetworkingIdentity is 136 bytes; allocate 256 bytes (8-byte aligned) for safety
+        let mut identity = [0u64; 32];
+        (api.id_clear)(identity.as_mut_ptr() as *mut c_void);
+        (api.id_set_steam64)(identity.as_mut_ptr() as *mut c_void, steam_id);
+
+        // SteamNetConnectionRealTimeStatus_t: offset 0 = m_eState (i32), offset 4 = m_nPing (i32)
+        let mut status = [0i32; 64];
+        let state = (api.get_session_info)(
+            iface,
+            identity.as_ptr() as *const c_void,
+            std::ptr::null_mut(),
+            status.as_mut_ptr() as *mut c_void,
+        );
+        // k_ESteamNetworkingConnectionState_Connected == 3
+        if state == 3 && (0..=9999).contains(&status[1]) {
+            Some(status[1] as u32)
+        } else {
+            None
+        }
+    }))
+    .ok()
+    .flatten()
+}
+
+fn parse_ping_ms_from_text(text: &str) -> Option<u32> {
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut idx = 0usize;
+    while let Some(rel) = lower[idx..].find("ms") {
+        let ms_pos = idx + rel;
+        let after = bytes.get(ms_pos + 2).copied();
+        if after.is_none_or(|b| !b.is_ascii_alphabetic()) {
+            let mut end = ms_pos;
+            while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+                end -= 1;
+            }
+            let mut start = end;
+            while start > 0 && bytes[start - 1].is_ascii_digit() {
+                start -= 1;
+            }
+            if start < end
+                && let Ok(val) = lower[start..end].parse::<u32>()
+                && val <= 9999
+            {
+                return Some(val);
+            }
+        }
+        idx = ms_pos + 2;
+    }
+    None
+}
+
 fn is_live_enemy(player_handle: FieldInsHandle, chr: &ChrIns) -> bool {
     chr.field_ins_handle != player_handle
         && chr.npc_id != 1000
@@ -1520,15 +1737,25 @@ fn read_live_world() -> LiveWorldPoll {
     let mut boss_handles: Vec<(FieldInsHandle, String)> = Vec::new();
     let mut tag_handles: Vec<(FieldInsHandle, f32)> = Vec::new();
     let mut friend_names: HashMap<u32, String> = HashMap::new();
+    let mut friend_tag_pings: HashMap<u32, u32> = HashMap::new();
     let mut enemy_tag_names: HashMap<u32, String> = HashMap::new();
 
     if let Some(fe) = fe_opt {
         let _ = catch_unwind(AssertUnwindSafe(|| {
             for entry in &fe.friendly_chr_tag_displays {
-                if !entry.field_ins_handle.is_empty()
-                    && let Some(n) = safe_read_dl_string(&entry.name_string)
-                {
-                    friend_names.insert(entry.field_ins_handle.selector.0, n);
+                if !entry.field_ins_handle.is_empty() {
+                    let sel = entry.field_ins_handle.selector.0;
+                    if let Some(n) = safe_read_dl_string(&entry.name_string) {
+                        if let Some(ms) = parse_ping_ms_from_text(&n) {
+                            friend_tag_pings.insert(sel, ms);
+                        }
+                        friend_names.insert(sel, n);
+                    }
+                    if let Some(role) = safe_read_dl_string(&entry.role_string)
+                        && let Some(ms) = parse_ping_ms_from_text(&role)
+                    {
+                        friend_tag_pings.insert(sel, ms);
+                    }
                 }
             }
             for tag in &fe.frontend_values.enemy_chr_tag_data {
@@ -1584,12 +1811,33 @@ fn read_live_world() -> LiveWorldPoll {
         .cloned()
         .or_else(|| safe_read_player_game_name(player))
         .unwrap_or_else(|| "我".to_string());
-    poll.local_player = Some((local_sel, local_name));
+    let local_level = safe_read_player_level(player);
+    poll.local_player = Some(PolledPlayer {
+        selector: local_sel,
+        name: local_name,
+        level: local_level,
+        ping_ms: None,
+    });
 
     let mut ally_selectors: HashSet<u32> = HashSet::new();
     ally_selectors.insert(local_sel);
     let mut teammate_positions: Vec<(u32, [f32; 3])> = Vec::new();
     let mut summon_positions: Vec<[f32; 3]> = Vec::new();
+    let mut session_entries: Vec<(i32, u32, u64)> = Vec::new();
+
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(sm) = unsafe { CSSessionManager::instance() } {
+            for entry in sm.players.iter() {
+                if !entry.is_local_player && is_valid_steam_id64(entry.base.steam_id) {
+                    session_entries.push((
+                        entry.game_data_index,
+                        entry.character_event_id,
+                        entry.base.steam_id,
+                    ));
+                }
+            }
+        }
+    }));
 
     let _ = catch_unwind(AssertUnwindSafe(|| {
         for mate in world.player_chr_set.characters() {
@@ -1609,7 +1857,16 @@ fn read_live_world() -> LiveWorldPoll {
                 .cloned()
                 .or_else(|| safe_read_player_game_name(mate))
                 .unwrap_or_else(|| format!("队友{}", poll.teammates.len() + 1));
-            poll.teammates.push((sel, name));
+            let level = safe_read_player_level(mate);
+            let ping_ms = safe_read_player_steam_id(mate, &session_entries)
+                .and_then(query_steam_ping_ms)
+                .or_else(|| friend_tag_pings.get(&sel).copied());
+            poll.teammates.push(PolledPlayer {
+                selector: sel,
+                name,
+                level,
+                ping_ms,
+            });
         }
 
         for summon in world.summon_buddy_chr_set.characters() {
@@ -2044,8 +2301,8 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
 
     let desc = TowerModDesc {
         id: c"community.combat_damage".as_ptr(),
-        version: c"1.4.2".as_ptr(),
-        name: c"弱点侦测 & 伤害统计（Demo）".as_ptr(),
+        version: c"1.4.3".as_ptr(),
+        name: c"弱点侦测 & 伤害统计".as_ptr(),
         author: c"蓝波大人".as_ptr(),
         scope: SCOPE_CLIENT_ONLY,
     };
@@ -2074,7 +2331,7 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
 
     (api_ref.log_message)(
         handle,
-        c"loaded v1.4.2 (v145 compatible + event/resume fallback + first-hit DPS clock + DWrite cache + run total & taken)"
+        c"loaded v1.4.3 (v145 compatible + coop player level & SteamNetworkingMessages ping + first-hit DPS clock)"
             .as_ptr(),
     );
     TOWER_OK
@@ -2115,12 +2372,37 @@ mod tests {
         }
     }
 
+    fn polled(selector: u32, name: &str, level: Option<u32>, ping_ms: Option<u32>) -> PolledPlayer {
+        PolledPlayer {
+            selector,
+            name: name.into(),
+            level,
+            ping_ms,
+        }
+    }
+
     #[test]
     fn player_game_data_character_name_offset_is_exact() {
         assert_eq!(
             offset_of!(PlayerGameData, gender),
             offset_of!(PlayerGameData, chr_type) + 4 + 34
         );
+        assert_eq!(offset_of!(PlayerGameData, level), 0x68);
+        assert_eq!(offset_of!(SessionManagerPlayerEntryBase, steam_id), 0x10);
+        assert_eq!(offset_of!(PlayerNetworkSession, remote_identity), 0x8);
+    }
+
+    #[test]
+    fn steam_id64_and_ping_text_helpers_validate_cleanly() {
+        assert!(is_valid_steam_id64(76_561_198_012_345_678));
+        assert!(!is_valid_steam_id64(0));
+        assert!(!is_valid_steam_id64(12345));
+
+        assert_eq!(parse_ping_ms_from_text("42ms"), Some(42));
+        assert_eq!(parse_ping_ms_from_text("Host · 128 ms"), Some(128));
+        assert_eq!(parse_ping_ms_from_text("Lv.150 (35MS)"), Some(35));
+        assert_eq!(parse_ping_ms_from_text("items"), None);
+        assert_eq!(parse_ping_ms_from_text("no ping here"), None);
     }
 
     #[test]
@@ -2371,7 +2653,7 @@ mod tests {
             locked_handle_raw: u32::MAX,
             boss_slots: 1,
             tag_slots: 0,
-            local_player: Some((0x1000_0001, "我".into())),
+            local_player: Some(polled(0x1000_0001, "我", Some(120), None)),
             target: Some(ResolvedTarget {
                 selector: 0x1010_0042,
                 npc_param_id: 47000010,
@@ -2408,7 +2690,7 @@ mod tests {
             locked_handle_raw: 0x1010_0042,
             boss_slots: 1,
             tag_slots: 0,
-            local_player: Some((0x1000_0001, "我".into())),
+            local_player: Some(polled(0x1000_0001, "我", Some(120), None)),
             target: Some(ResolvedTarget {
                 selector: 0x1010_0042,
                 npc_param_id: 47000010,
@@ -2444,7 +2726,7 @@ mod tests {
             locked_handle_raw: u32::MAX,
             boss_slots: 1,
             tag_slots: 0,
-            local_player: Some((0x1000_0001, "我".into())),
+            local_player: Some(polled(0x1000_0001, "我", Some(120), None)),
             target: None,
             ..Default::default()
         });
@@ -2489,8 +2771,11 @@ mod tests {
         host.apply_world_poll(LiveWorldPoll {
             world_ok: true,
             fe_ok: true,
-            local_player: Some((0x1111, "小调香".into())),
-            teammates: vec![(0x2222, "死瞳队友".into()), (0x3333, "赌徒队友".into())],
+            local_player: Some(polled(0x1111, "小调香", Some(128), None)),
+            teammates: vec![
+                polled(0x2222, "死瞳队友", Some(150), Some(38)),
+                polled(0x3333, "赌徒队友", Some(142), Some(96)),
+            ],
             enemy_samples: vec![sample(0x9001, 30_000, u32::MAX, None)],
             ..Default::default()
         });
@@ -2506,8 +2791,11 @@ mod tests {
         host.apply_world_poll(LiveWorldPoll {
             world_ok: true,
             fe_ok: true,
-            local_player: Some((0x1111, "小调香".into())),
-            teammates: vec![(0x2222, "死瞳队友".into()), (0x3333, "赌徒队友".into())],
+            local_player: Some(polled(0x1111, "小调香", Some(128), None)),
+            teammates: vec![
+                polled(0x2222, "死瞳队友", Some(150), Some(38)),
+                polled(0x3333, "赌徒队友", Some(142), Some(96)),
+            ],
             enemy_samples: vec![sample(0x9001, 24_000, 0x1111, None)],
             ..Default::default()
         });
@@ -2523,8 +2811,11 @@ mod tests {
         host.apply_world_poll(LiveWorldPoll {
             world_ok: true,
             fe_ok: true,
-            local_player: Some((0x1111, "小调香".into())),
-            teammates: vec![(0x2222, "死瞳队友".into()), (0x3333, "赌徒队友".into())],
+            local_player: Some(polled(0x1111, "小调香", Some(128), None)),
+            teammates: vec![
+                polled(0x2222, "死瞳队友", Some(150), Some(38)),
+                polled(0x3333, "赌徒队友", Some(142), Some(96)),
+            ],
             enemy_samples: vec![sample(0x9001, 14_000, 0x2222, None)],
             ..Default::default()
         });
@@ -2539,8 +2830,11 @@ mod tests {
         host.apply_world_poll(LiveWorldPoll {
             world_ok: true,
             fe_ok: true,
-            local_player: Some((0x1111, "小调香".into())),
-            teammates: vec![(0x2222, "死瞳队友".into()), (0x3333, "赌徒队友".into())],
+            local_player: Some(polled(0x1111, "小调香", Some(128), None)),
+            teammates: vec![
+                polled(0x2222, "死瞳队友", Some(150), Some(38)),
+                polled(0x3333, "赌徒队友", Some(142), Some(96)),
+            ],
             enemy_samples: vec![sample(0x9001, 10_000, 0x3333, None)],
             ..Default::default()
         });
@@ -2552,12 +2846,18 @@ mod tests {
         assert_eq!(hud.dps, 2_000);
         assert_eq!(hud.party_rows.len(), 3);
         assert_eq!(hud.party_rows[0].name, "死瞳队友");
+        assert_eq!(hud.party_rows[0].level, Some(150));
+        assert_eq!(hud.party_rows[0].ping_ms, Some(38));
         assert_eq!(hud.party_rows[0].damage, 10_000);
         assert_eq!(hud.party_rows[0].share_pct, 50);
         assert_eq!(hud.party_rows[1].name, "小调香");
+        assert_eq!(hud.party_rows[1].level, Some(128));
+        assert_eq!(hud.party_rows[1].ping_ms, None);
         assert_eq!(hud.party_rows[1].damage, 6_000);
         assert_eq!(hud.party_rows[1].share_pct, 30);
         assert_eq!(hud.party_rows[2].name, "赌徒队友");
+        assert_eq!(hud.party_rows[2].level, Some(142));
+        assert_eq!(hud.party_rows[2].ping_ms, Some(96));
         assert_eq!(hud.party_rows[2].damage, 4_000);
         assert_eq!(hud.party_rows[2].share_pct, 20);
 
@@ -2569,8 +2869,8 @@ mod tests {
         guest2.apply_world_poll(LiveWorldPoll {
             world_ok: true,
             fe_ok: true,
-            local_player: Some((0x1111, "客机".into())),
-            teammates: vec![(0x2222, "房主".into())],
+            local_player: Some(polled(0x1111, "客机", Some(100), None)),
+            teammates: vec![polled(0x2222, "房主", Some(115), Some(45))],
             enemy_samples: vec![sample(0x8001, 5_000, u32::MAX, None)],
             ..Default::default()
         });
@@ -2583,8 +2883,8 @@ mod tests {
         guest2.apply_world_poll(LiveWorldPoll {
             world_ok: true,
             fe_ok: true,
-            local_player: Some((0x1111, "客机".into())),
-            teammates: vec![(0x2222, "房主".into())],
+            local_player: Some(polled(0x1111, "客机", Some(100), None)),
+            teammates: vec![polled(0x2222, "房主", Some(115), Some(45))],
             enemy_samples: vec![sample(0x8001, 3_000, u32::MAX, Some(0x2222))],
             ..Default::default()
         });
@@ -2592,8 +2892,8 @@ mod tests {
         guest2.apply_world_poll(LiveWorldPoll {
             world_ok: true,
             fe_ok: true,
-            local_player: Some((0x1111, "客机".into())),
-            teammates: vec![(0x2222, "房主".into())],
+            local_player: Some(polled(0x1111, "客机", Some(100), None)),
+            teammates: vec![polled(0x2222, "房主", Some(115), Some(45))],
             enemy_samples: vec![sample(0x8001, 2_200, u32::MAX, None)],
             ..Default::default()
         });
@@ -2616,8 +2916,11 @@ mod tests {
         guest3.apply_world_poll(LiveWorldPoll {
             world_ok: true,
             fe_ok: true,
-            local_player: Some((0x1111, "客机".into())),
-            teammates: vec![(0x2222, "房主".into()), (0x3333, "法师队友".into())],
+            local_player: Some(polled(0x1111, "客机", Some(100), None)),
+            teammates: vec![
+                polled(0x2222, "房主", Some(115), Some(45)),
+                polled(0x3333, "法师队友", Some(130), Some(140)),
+            ],
             enemy_samples: vec![sample(0x9002, 12_000, u32::MAX, None)],
             ..Default::default()
         });
@@ -2630,8 +2933,11 @@ mod tests {
         guest3.apply_world_poll(LiveWorldPoll {
             world_ok: true,
             fe_ok: true,
-            local_player: Some((0x1111, "客机".into())),
-            teammates: vec![(0x2222, "房主".into()), (0x3333, "法师队友".into())],
+            local_player: Some(polled(0x1111, "客机", Some(100), None)),
+            teammates: vec![
+                polled(0x2222, "房主", Some(115), Some(45)),
+                polled(0x3333, "法师队友", Some(130), Some(140)),
+            ],
             enemy_samples: vec![sample(0x9002, 9_500, u32::MAX, Some(0x3333))],
             ..Default::default()
         });

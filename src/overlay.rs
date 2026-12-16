@@ -56,6 +56,8 @@ use windows::core::{BOOL, w};
 pub(crate) struct PlayerHudRow {
     pub name: String,
     pub is_local: bool,
+    pub level: Option<u32>,
+    pub ping_ms: Option<u32>,
     pub damage: u64,
     pub dps: u64,
     pub share_pct: u8,
@@ -178,6 +180,16 @@ fn player_row_color(color_idx: u8) -> (u8, u8, u8) {
         3 => (144, 198, 142), // 队友3：苔翠绿
         4 => (182, 148, 218), // 队友4：暮紫
         _ => (154, 146, 134), // 其他（骨灰/异常）：石灰
+    }
+}
+
+fn ping_color(ms: u32) -> (u8, u8, u8) {
+    if ms < 60 {
+        (132, 206, 138) // 良好：翠绿
+    } else if ms <= 120 {
+        (234, 196, 108) // 一般：古铜金
+    } else {
+        (228, 114, 106) // 偏高：珊瑚红
     }
 }
 
@@ -465,7 +477,9 @@ impl Renderer {
             team_sum_y = cursor_y;
             cursor_y += 20.0 * s;
             party_rows_y = cursor_y;
-            cursor_y += (visible_party_rows as f32) * 24.0 * s;
+            for row in snap.party_rows.iter().take(visible_party_rows) {
+                cursor_y += if row.color_idx == 255 { 24.0 * s } else { 37.5 * s };
+            }
         } else {
             label_y = cursor_y;
             cursor_y += 16.0 * s;
@@ -818,35 +832,74 @@ impl Renderer {
                     .max(1);
                 let track_brush = self.brush(rgba(28, 22, 19, 0.90))?;
 
-                for (idx, row) in snap.party_rows.iter().take(visible_party_rows).enumerate() {
-                    let ry = party_rows_y + (idx as f32) * 24.0 * s;
-                    let stat_text = format!(
-                        "{} · {}/s · {}%",
-                        format_thousands(row.damage),
-                        format_thousands(row.dps),
-                        row.share_pct
-                    );
-                    let (l_stat, stat_w, _) = self.layout(&stat_text, &fmts.party_stat, inner_w * 0.72, 17.0 * s)?;
-                    let stat_brush = if row.is_local { &b_gold } else { &b_parchment };
-                    self.draw_text(&l_stat, cw - pad_x - inner_w * 0.72, ry, stat_brush, &text_shadow, s);
-
-                    let name_max_w = (inner_w - stat_w - 8.0 * s).max(40.0);
-                    let name_brush = if row.color_idx == 255 {
-                        &b_subtle
-                    } else if row.is_local {
-                        &b_parchment
-                    } else {
-                        &b_muted
-                    };
-                    let (l_name, _, _) = self.layout(&row.name, &fmts.party_name, name_max_w, 17.0 * s)?;
-                    self.draw_text(&l_name, pad_x, ry, name_brush, &text_shadow, s);
-
-                    let bar_y = ry + 17.5 * s;
+                let mut ry = party_rows_y;
+                for row in snap.party_rows.iter().take(visible_party_rows) {
                     let bar_h = 3.0 * s;
                     let bar_w = cw - pad_x * 2.0;
                     let frac = (row.damage as f32 / max_row_dmg as f32).clamp(0.0, 1.0);
                     let rgb = player_row_color(row.color_idx);
                     let fill_brush = self.brush(rgba(rgb.0, rgb.1, rgb.2, if row.is_local { 0.92 } else { 0.78 }))?;
+
+                    let bar_y = if row.color_idx == 255 {
+                        // 骨灰/异常：保持单行紧凑展示
+                        let stat_text = format!(
+                            "{} · {}/s · {}%",
+                            format_thousands(row.damage),
+                            format_thousands(row.dps),
+                            row.share_pct
+                        );
+                        let (l_stat, stat_w, _) = self.layout(&stat_text, &fmts.party_stat, inner_w * 0.72, 17.0 * s)?;
+                        self.draw_text(&l_stat, cw - pad_x - inner_w * 0.72, ry, &b_parchment, &text_shadow, s);
+
+                        let name_max_w = (inner_w - stat_w - 8.0 * s).max(40.0);
+                        let (l_name, _, _) = self.layout(&row.name, &fmts.party_name, name_max_w, 17.0 * s)?;
+                        self.draw_text(&l_name, pad_x, ry, &b_subtle, &text_shadow, s);
+
+                        let by = ry + 17.5 * s;
+                        ry += 24.0 * s;
+                        by
+                    } else {
+                        // 玩家行：两行紧凑排版（上行：名字 + 等级/延迟；下行：总伤·占比 + 秒伤）
+                        let mut meta_left_x = cw - pad_x;
+                        if let Some(ms) = row.ping_ms {
+                            let ping_txt = format!("{ms}ms");
+                            let (l_ping, pw, _) = self.layout(&ping_txt, &fmts.gauge_lbl, inner_w * 0.4, 15.0 * s)?;
+                            meta_left_x -= pw;
+                            let prgb = ping_color(ms);
+                            let p_brush = self.brush(rgba(prgb.0, prgb.1, prgb.2, 0.96))?;
+                            self.draw_text(&l_ping, meta_left_x, ry + 1.0 * s, &p_brush, &text_shadow, s);
+                        }
+                        if let Some(lvl) = row.level {
+                            let lvl_txt = if row.ping_ms.is_some() {
+                                format!("Lv.{lvl} · ")
+                            } else {
+                                format!("Lv.{lvl}")
+                            };
+                            let (l_lvl, lw, _) = self.layout(&lvl_txt, &fmts.gauge_lbl, inner_w * 0.45, 15.0 * s)?;
+                            meta_left_x -= lw;
+                            self.draw_text(&l_lvl, meta_left_x, ry + 1.0 * s, &b_muted, &text_shadow, s);
+                        }
+
+                        let name_max_w = (meta_left_x - pad_x - 6.0 * s).max(40.0);
+                        let name_brush = if row.is_local { &b_parchment } else { &b_muted };
+                        let (l_name, _, _) = self.layout(&row.name, &fmts.party_name, name_max_w, 17.0 * s)?;
+                        self.draw_text(&l_name, pad_x, ry, name_brush, &text_shadow, s);
+
+                        let sub_row_y = ry + 15.5 * s;
+                        let dmg_share = format!("{} · {}%", format_thousands(row.damage), row.share_pct);
+                        let dps_txt = format!("{}/s", format_thousands(row.dps));
+                        let dmg_brush = if row.is_local { &b_gold } else { &b_parchment };
+                        let dps_brush = if row.is_local { &b_gold } else { &b_muted };
+                        let (l_dmg, _, _) = self.layout(&dmg_share, &fmts.gauge_lbl, inner_w * 0.65, 15.0 * s)?;
+                        self.draw_text(&l_dmg, pad_x, sub_row_y, dmg_brush, &text_shadow, s);
+                        let (l_dps, _, _) = self.layout(&dps_txt, &fmts.gauge_val, inner_w * 0.45, 15.0 * s)?;
+                        self.draw_text(&l_dps, cw - pad_x - inner_w * 0.45, sub_row_y, dps_brush, &text_shadow, s);
+
+                        let by = ry + 30.5 * s;
+                        ry += 37.5 * s;
+                        by
+                    };
+
                     unsafe {
                         self.dc_rt.FillRectangle(
                             &D2D_RECT_F {
