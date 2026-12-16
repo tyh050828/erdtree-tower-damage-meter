@@ -1,9 +1,9 @@
 {
   "id": "community.combat_damage",
   "name": "弱点侦测 & 伤害统计",
-  "description": "让我看看是谁在联机里划水偷懒，顺便把 Boss 的老底（弱点、高抗、韧性、异常条）扒个精光。纯客户端实时 DPS/承伤处刑台，谁在刮痧谁在当爹一眼看穿。（适配 v145）",
+  "description": "让我看看是谁在联机里划水偷懒，顺便把 Boss 的老底（弱点、高抗、韧性、异常条）扒个精光。纯客户端实时 DPS/承伤/队友等级延迟处刑台，谁在刮痧谁在当爹一眼看穿。（适配 2.6.1 v146 / 兼容 v145）",
   "author": "蓝波大人",
-  "version": "1.4.3",
+  "version": "1.4.4",
   "scope": "client",
   "api_version": 1,
   "asset": "combat_damage_meter.dll",

@@ -2301,7 +2301,7 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
 
     let desc = TowerModDesc {
         id: c"community.combat_damage".as_ptr(),
-        version: c"1.4.3".as_ptr(),
+        version: c"1.4.4".as_ptr(),
         name: c"弱点侦测 & 伤害统计".as_ptr(),
         author: c"蓝波大人".as_ptr(),
         scope: SCOPE_CLIENT_ONLY,
@@ -2331,7 +2331,7 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
 
     (api_ref.log_message)(
         handle,
-        c"loaded v1.4.3 (v145 compatible + coop player level & SteamNetworkingMessages ping + first-hit DPS clock)"
+        c"loaded v1.4.4 (v146/v145 compatible + coop player level & SteamNetworkingMessages ping + first-hit DPS clock)"
             .as_ptr(),
     );
     TOWER_OK
