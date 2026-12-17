@@ -34,7 +34,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
     ClientToScreen, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject,
-    HDC, SelectObject,
+    HBITMAP, HDC, HGDIOBJ, SelectObject,
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -60,6 +60,8 @@ pub(crate) struct PlayerHudRow {
     pub level: Option<u32>,
     pub ping_ms: Option<u32>,
     pub damage: u64,
+    pub taken_damage: u64,
+    pub deaths: u32,
     pub dps: u64,
     pub share_pct: u8,
     pub color_idx: u8,
@@ -216,6 +218,16 @@ fn format_thousands(n: u64) -> String {
     out
 }
 
+fn format_compact(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
 fn format_clock_ms(ms: u64) -> String {
     let total_tenths = ms / 100;
     let tenths = total_tenths % 10;
@@ -306,11 +318,31 @@ struct CachedFormats {
     gauge_val: IDWriteTextFormat,
 }
 
+struct CachedSurface {
+    mem_dc: HDC,
+    hbitmap: HBITMAP,
+    old_obj: HGDIOBJ,
+    bits: *mut std::ffi::c_void,
+    w: i32,
+    h: i32,
+}
+
+impl Drop for CachedSurface {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.mem_dc, self.old_obj);
+            let _ = DeleteObject(self.hbitmap.into());
+            let _ = DeleteDC(self.mem_dc);
+        }
+    }
+}
+
 struct Renderer {
     d2d: ID2D1Factory,
     dwrite: IDWriteFactory,
     dc_rt: ID2D1DCRenderTarget,
     formats: Option<CachedFormats>,
+    surface: Option<CachedSurface>,
 }
 
 impl Renderer {
@@ -334,7 +366,57 @@ impl Renderer {
             dwrite,
             dc_rt,
             formats: None,
+            surface: None,
         })
+    }
+
+    fn ensure_surface(&mut self, w: i32, h: i32) -> windows::core::Result<HDC> {
+        let reuse = self
+            .surface
+            .as_ref()
+            .is_some_and(|surf| surf.w == w && surf.h == h);
+        if !reuse {
+            self.surface = None;
+            let mem_dc: HDC = unsafe { CreateCompatibleDC(None) };
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+            let hbitmap = match unsafe {
+                CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+            } {
+                Ok(bmp) => bmp,
+                Err(e) => {
+                    unsafe {
+                        let _ = DeleteDC(mem_dc);
+                    }
+                    return Err(e);
+                }
+            };
+            let old_obj = unsafe { SelectObject(mem_dc, hbitmap.into()) };
+            self.surface = Some(CachedSurface {
+                mem_dc,
+                hbitmap,
+                old_obj,
+                bits,
+                w,
+                h,
+            });
+        }
+        let surf = self.surface.as_ref().unwrap();
+        if !surf.bits.is_null() {
+            unsafe { write_bytes(surf.bits, 0, (w * h * 4) as usize) };
+        }
+        Ok(surf.mem_dc)
     }
 
     fn get_formats(&mut self, s: f32) -> windows::core::Result<CachedFormats> {
@@ -517,7 +599,10 @@ impl Renderer {
         }
 
         let has_meta = snap.taken_damage > 0
-            || (snap.run_player_damage > 0 && snap.run_player_damage > snap.player_damage);
+            || (coop_mode && snap.run_player_damage > 0)
+            || (!coop_mode
+                && snap.run_player_damage > 0
+                && snap.run_player_damage > snap.player_damage);
         let meta_y = cursor_y;
         if has_meta {
             cursor_y += 16.0 * s;
@@ -662,26 +747,8 @@ impl Renderer {
         let bmp_w = width;
         let bmp_h = height;
 
-        // Allocate top-down 32bpp DIB for UpdateLayeredWindow
-        let mem_dc: HDC = unsafe { CreateCompatibleDC(None) };
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: bmp_w,
-                biHeight: -bmp_h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-        let hbitmap = unsafe { CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)? };
-        let old_obj = unsafe { SelectObject(mem_dc, hbitmap.into()) };
-        if !bits.is_null() {
-            unsafe { write_bytes(bits, 0, (bmp_w * bmp_h * 4) as usize) };
-        }
+        // Reuse top-down 32bpp DIB when card dimensions are unchanged
+        let mem_dc = self.ensure_surface(bmp_w, bmp_h)?;
 
         let draw_res = (|| -> windows::core::Result<()> {
             let bind_rect = RECT {
@@ -957,10 +1024,31 @@ impl Renderer {
                         let dps_txt = format!("{}/s", format_thousands(row.dps));
                         let dmg_brush = if row.is_local { &b_gold } else { &b_parchment };
                         let dps_brush = if row.is_local { &b_gold } else { &b_muted };
-                        let (l_dmg, _, _) = self.layout(&dmg_share, &fmts.gauge_lbl, inner_w * 0.65, 15.0 * s)?;
+                        let (l_dmg, dmg_w, _) = self.layout(&dmg_share, &fmts.gauge_lbl, inner_w * 0.55, 15.0 * s)?;
                         self.draw_text(&l_dmg, pad_x, sub_row_y, dmg_brush, &text_shadow, s);
-                        let (l_dps, _, _) = self.layout(&dps_txt, &fmts.gauge_val, inner_w * 0.45, 15.0 * s)?;
-                        self.draw_text(&l_dps, cw - pad_x - inner_w * 0.45, sub_row_y, dps_brush, &text_shadow, s);
+                        let (l_dps, dps_w, _) = self.layout(&dps_txt, &fmts.gauge_val, inner_w * 0.35, 15.0 * s)?;
+                        self.draw_text(&l_dps, cw - pad_x - inner_w * 0.35, sub_row_y, dps_brush, &text_shadow, s);
+
+                        // Compact taken damage & death badges between damage/share and DPS
+                        let mut badge_x = pad_x + dmg_w + 5.0 * s;
+                        let badge_max_x = cw - pad_x - dps_w - 6.0 * s;
+                        if row.taken_damage > 0 && badge_x + 28.0 * s <= badge_max_x {
+                            let taken_txt = format!("承{}", format_compact(row.taken_damage));
+                            let (l_tk, tk_w, _) = self.layout(&taken_txt, &fmts.gauge_lbl, badge_max_x - badge_x, 15.0 * s)?;
+                            if badge_x + tk_w <= badge_max_x + 1.0 {
+                                let tk_brush = self.brush(rgba(196, 150, 140, 0.88))?;
+                                self.draw_text(&l_tk, badge_x, sub_row_y, &tk_brush, &text_shadow, s);
+                                badge_x += tk_w + 5.0 * s;
+                            }
+                        }
+                        if row.deaths > 0 && badge_x + 18.0 * s <= badge_max_x {
+                            let death_txt = format!("倒{}", row.deaths);
+                            let (l_d, d_w, _) = self.layout(&death_txt, &fmts.gauge_lbl, badge_max_x - badge_x, 15.0 * s)?;
+                            if badge_x + d_w <= badge_max_x + 1.0 {
+                                let d_brush = self.brush(rgba(228, 114, 106, 0.95))?;
+                                self.draw_text(&l_d, badge_x, sub_row_y, &d_brush, &text_shadow, s);
+                            }
+                        }
 
                         let by = ry + 30.5 * s;
                         ry += 37.5 * s;
@@ -1363,23 +1451,9 @@ impl Renderer {
                     Some(&blend),
                     ULW_ALPHA,
                 );
-                let _ = SetWindowPos(
-                    overlay_hwnd,
-                    Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
             }
         }
 
-        unsafe {
-            SelectObject(mem_dc, old_obj);
-            let _ = DeleteObject(hbitmap.into());
-            let _ = DeleteDC(mem_dc);
-        }
         draw_res
     }
 }
@@ -1515,6 +1589,15 @@ fn run_loop() {
                 Ok(()) => {
                     if !shown {
                         unsafe {
+                            let _ = SetWindowPos(
+                                overlay_hwnd,
+                                Some(HWND_TOPMOST),
+                                0,
+                                0,
+                                0,
+                                0,
+                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                            );
                             let _ = ShowWindow(overlay_hwnd, SW_SHOWNOACTIVATE);
                         }
                         shown = true;

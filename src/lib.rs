@@ -36,6 +36,7 @@ const POST_COMBAT_HUD_MS: u64 = 10_000;
 const DAMAGE_TYPE_LABELS: [&str; 8] = ["标准", "斩击", "打击", "突刺", "魔力", "火", "雷", "圣"];
 const STATUS_LABELS: [&str; 5] = ["出血", "冻伤", "腐败", "中毒", "催眠"];
 const STATUS_IMMUNITY_SPEFFECTS: [i32; 5] = [90020, 90040, 90010, 90000, 90060];
+const RUN_TOTAL_STATE_KEY: &str = "combat_damage_meter:run_total";
 
 #[repr(C)]
 pub struct TowerModDesc {
@@ -231,6 +232,7 @@ struct PolledPlayer {
     level: Option<u32>,
     ping_ms: Option<u32>,
     hp: Option<i32>,
+    max_hp: Option<i32>,
     is_dead: bool,
 }
 
@@ -299,6 +301,7 @@ struct PlayerCombatStats {
     taken_damage: u64,
     deaths: u32,
     last_hp: Option<i32>,
+    last_max_hp: Option<i32>,
     was_dead: bool,
 }
 
@@ -411,6 +414,7 @@ impl CombatSession {
             taken_damage: 0,
             deaths: 0,
             last_hp: None,
+            last_max_hp: None,
             was_dead: false,
         });
         self.players.len() - 1
@@ -427,10 +431,33 @@ impl CombatSession {
             if let Some(hp) = local.hp {
                 p.last_hp = Some(hp.max(0));
             }
+            if let Some(mhp) = local.max_hp {
+                p.last_max_hp = Some(mhp.max(0));
+            }
         }
+        let active_mate_sels: Vec<u32> = teammates.iter().map(|m| m.selector).collect();
         for mate in teammates {
             let hp_clamped = mate.hp.map(|h| h.max(0));
-            if let Some(p) = self.players.iter_mut().find(|p| p.selector == mate.selector) {
+            let max_hp_clamped = mate.max_hp.map(|h| h.max(0));
+            let existing_idx = self
+                .players
+                .iter()
+                .position(|p| !p.is_local && p.selector == mate.selector);
+            let reconnected_idx = if existing_idx.is_none()
+                && !mate.name.is_empty()
+                && !mate.name.starts_with("队友")
+            {
+                self.players.iter().position(|p| {
+                    !p.is_local
+                        && p.name == mate.name
+                        && !active_mate_sels.contains(&p.selector)
+                })
+            } else {
+                None
+            };
+
+            if let Some(idx) = existing_idx {
+                let p = &mut self.players[idx];
                 if !mate.name.is_empty() && !mate.name.starts_with("队友") {
                     p.name = mate.name.clone();
                 }
@@ -441,14 +468,36 @@ impl CombatSession {
                 if let (Some(prev), Some(cur)) = (p.last_hp, hp_clamped)
                     && cur < prev
                 {
-                    p.taken_damage = p.taken_damage.saturating_add((prev - cur) as u64);
+                    let raw_drop = prev - cur;
+                    let max_drop = match (p.last_max_hp, max_hp_clamped) {
+                        (Some(pm), Some(cm)) if cm < pm => pm - cm,
+                        _ => 0,
+                    };
+                    let actual_drop = (raw_drop - max_drop).max(0) as u64;
+                    if actual_drop > 0 {
+                        p.taken_damage = p.taken_damage.saturating_add(actual_drop);
+                    }
                 }
                 if hp_clamped.is_some() {
                     p.last_hp = hp_clamped;
                 }
+                if max_hp_clamped.is_some() {
+                    p.last_max_hp = max_hp_clamped;
+                }
                 if !p.was_dead && mate.is_dead {
                     p.deaths = p.deaths.saturating_add(1);
                 }
+                p.was_dead = mate.is_dead;
+            } else if let Some(idx) = reconnected_idx {
+                // Reconnected teammate got a new entity selector: merge stats & reset HP baseline
+                let p = &mut self.players[idx];
+                p.selector = mate.selector;
+                if mate.level.is_some() {
+                    p.level = mate.level;
+                }
+                p.ping_ms = mate.ping_ms;
+                p.last_hp = hp_clamped;
+                p.last_max_hp = max_hp_clamped;
                 p.was_dead = mate.is_dead;
             } else {
                 let next_color = (self.players.iter().filter(|p| !p.is_local).count() + 1)
@@ -466,6 +515,7 @@ impl CombatSession {
                     taken_damage: 0,
                     deaths: 0,
                     last_hp: hp_clamped,
+                    last_max_hp: max_hp_clamped,
                     was_dead: mate.is_dead,
                 });
             }
@@ -587,6 +637,8 @@ impl CombatSession {
                     level: p.level,
                     ping_ms: p.ping_ms,
                     damage: p.damage,
+                    taken_damage: p.taken_damage,
+                    deaths: p.deaths,
                     dps,
                     share_pct,
                     color_idx: p.color_idx,
@@ -608,6 +660,8 @@ impl CombatSession {
                 level: None,
                 ping_ms: None,
                 damage: other,
+                taken_damage: 0,
+                deaths: 0,
                 dps,
                 share_pct,
                 color_idx: 255,
@@ -863,6 +917,8 @@ struct MeterState {
     in_run: bool,
     hud_visible: bool,
     fight_index: u32,
+    run_seed: u64,
+    loaded_seed: Option<u64>,
     run_total_damage: u64,
     active: Option<CombatSession>,
     last_finished: Option<LastCombatSummary>,
@@ -882,6 +938,8 @@ impl Default for MeterState {
             in_run: false,
             hud_visible: true,
             fight_index: 0,
+            run_seed: 0,
+            loaded_seed: None,
             run_total_damage: 0,
             active: None,
             last_finished: None,
@@ -912,6 +970,8 @@ impl MeterState {
         }
         self.in_run = true;
         self.fight_index = 0;
+        self.run_seed = 0;
+        self.loaded_seed = None;
         self.run_total_damage = 0;
         self.cached_target = None;
         self.last_diag_key = None;
@@ -1976,6 +2036,7 @@ fn read_live_world() -> LiveWorldPoll {
         .unwrap_or_else(|| "我".to_string());
     let local_level = safe_read_player_level(player);
     let local_hp = player.chr_ins.modules.data.hp;
+    let local_max_hp = player.chr_ins.modules.data.max_hp;
     let local_dead = local_hp <= 0 || player.chr_ins.chr_flags1c5.death_flag();
     poll.local_player = Some(PolledPlayer {
         selector: local_sel,
@@ -1983,6 +2044,7 @@ fn read_live_world() -> LiveWorldPoll {
         level: local_level,
         ping_ms: None,
         hp: Some(local_hp.max(0)),
+        max_hp: Some(local_max_hp.max(0)),
         is_dead: local_dead,
     });
 
@@ -2016,6 +2078,7 @@ fn read_live_world() -> LiveWorldPoll {
                 continue;
             }
             let mate_hp = mate.chr_ins.modules.data.hp;
+            let mate_max_hp = mate.chr_ins.modules.data.max_hp;
             let mate_dead = mate_hp <= 0 || mate.chr_ins.chr_flags1c5.death_flag();
             if !mate_dead {
                 let q = mate.chr_ins.modules.physics.position;
@@ -2036,6 +2099,7 @@ fn read_live_world() -> LiveWorldPoll {
                 level,
                 ping_ms,
                 hp: Some(mate_hp.max(0)),
+                max_hp: Some(mate_max_hp.max(0)),
                 is_dead: mate_dead,
             });
         }
@@ -2328,6 +2392,45 @@ pub(crate) fn emit_log(line: String) {
     }
 }
 
+fn parse_persisted_run_total(raw: &str, expected_seed: u64) -> Option<u64> {
+    let (seed_s, total_s) = raw.trim().split_once(':')?;
+    let seed = seed_s.parse::<u64>().ok()?;
+    if seed == expected_seed && seed != 0 {
+        total_s.parse::<u64>().ok()
+    } else {
+        None
+    }
+}
+
+fn load_persisted_run_total(seed: u64) -> Option<u64> {
+    if seed == 0 {
+        return None;
+    }
+    let api = api_ref()?;
+    let key = CString::new(RUN_TOTAL_STATE_KEY).ok()?;
+    let mut buf = [0u8; 64];
+    let n = (api.get_custom_state)(key.as_ptr(), buf.as_mut_ptr() as *mut c_char, buf.len() as u32);
+    if n <= 0 {
+        return None;
+    }
+    let len = (n as usize).min(buf.len());
+    let s = std::str::from_utf8(&buf[..len]).ok()?;
+    parse_persisted_run_total(s, seed)
+}
+
+fn save_persisted_run_total(seed: u64, total: u64) {
+    if seed == 0 {
+        return;
+    }
+    let Some(api) = api_ref() else { return };
+    if let (Ok(key), Ok(val)) = (
+        CString::new(RUN_TOTAL_STATE_KEY),
+        CString::new(format!("{seed}:{total}")),
+    ) {
+        let _ = (api.set_custom_state)(key.as_ptr(), val.as_ptr());
+    }
+}
+
 fn emit_report(report: FinishedReport) {
     emit_log(report.log_line);
     let Some(api) = api_ref() else { return };
@@ -2340,15 +2443,23 @@ extern "C" fn hook_on_run_start(ctx: *const TowerRunContext) {
     if ctx.is_null() {
         return;
     }
-    let (report, hud) = catch_unwind(AssertUnwindSafe(|| {
+    let (report, hud, reset_seed) = catch_unwind(AssertUnwindSafe(|| {
+        let seed = unsafe { (*ctx).snapshot.seed };
         let Ok(mut m) = meter().lock() else {
-            return (None, HudSnapshot::default());
+            return (None, HudSnapshot::default(), 0);
         };
         let report = m.on_run_start();
+        if seed != 0 {
+            m.run_seed = seed;
+            m.loaded_seed = Some(seed);
+        }
         let hud = m.build_hud_snapshot(m.last_uptime_ms);
-        (report, hud)
+        (report, hud, seed)
     }))
-    .unwrap_or((None, HudSnapshot::default()));
+    .unwrap_or((None, HudSnapshot::default(), 0));
+    if reset_seed != 0 {
+        save_persisted_run_total(reset_seed, 0);
+    }
     overlay::update(hud);
     if let Some(r) = report {
         emit_report(r);
@@ -2408,15 +2519,32 @@ extern "C" fn hook_on_tick(ctx: *const TowerTickContext) {
     let Some(ctx) = (unsafe { ctx.as_ref() }) else {
         return;
     };
-    let (fight_report, should_poll_hud, immediate_hud) =
+    let (fight_report, should_poll_hud, immediate_hud, seed_to_load, save_total) =
         catch_unwind(AssertUnwindSafe(|| {
             let Ok(mut m) = meter().lock() else {
-                return (None, false, None);
+                return (None, false, None, None, None);
+            };
+            let seed = ctx.snapshot.seed;
+            if ctx.snapshot.active != 0 && seed != 0 {
+                if m.run_seed != seed {
+                    m.run_seed = seed;
+                }
+            }
+            let seed_to_load = if ctx.snapshot.active != 0 && seed != 0 && m.loaded_seed != Some(seed) {
+                m.loaded_seed = Some(seed);
+                Some(seed)
+            } else {
+                None
             };
             let fight_report = m.on_tick(ctx);
+            let save_total = if fight_report.is_some() && m.run_seed != 0 {
+                Some((m.run_seed, m.run_total_damage))
+            } else {
+                None
+            };
             if ctx.snapshot.active == 0 {
                 m.cached_target = None;
-                return (fight_report, false, Some(HudSnapshot::default()));
+                return (fight_report, false, Some(HudSnapshot::default()), None, save_total);
             }
             let in_active_combat = m.active.as_ref().is_some_and(|s| !s.cleared);
             let interval = if in_active_combat {
@@ -2430,9 +2558,22 @@ extern "C" fn hook_on_tick(ctx: *const TowerTickContext) {
                 m.last_hud_poll_ms = ctx.uptime_ms;
             }
             let immediate = (!should_poll).then(|| m.build_hud_snapshot(ctx.uptime_ms));
-            (fight_report, should_poll, immediate)
+            (fight_report, should_poll, immediate, seed_to_load, save_total)
         }))
-        .unwrap_or((None, false, None));
+        .unwrap_or((None, false, None, None, None));
+
+    if let Some(seed) = seed_to_load
+        && let Some(restored) = load_persisted_run_total(seed)
+        && let Ok(mut m) = meter().lock()
+        && m.run_seed == seed
+        && restored > m.run_total_damage
+    {
+        m.run_total_damage = restored;
+    }
+
+    if let Some((seed, total)) = save_total {
+        save_persisted_run_total(seed, total);
+    }
 
     if let Some(hud) = immediate_hud {
         overlay::update(hud);
@@ -2472,7 +2613,7 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
 
     let desc = TowerModDesc {
         id: c"community.combat_damage".as_ptr(),
-        version: c"1.5.0".as_ptr(),
+        version: c"1.6.0".as_ptr(),
         name: c"弱点侦测 & 伤害统计".as_ptr(),
         author: c"蓝波大人".as_ptr(),
         scope: SCOPE_CLIENT_ONLY,
@@ -2502,7 +2643,7 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
 
     (api_ref.log_message)(
         handle,
-        c"loaded v1.5.0 (v146/v145 compatible + coop MVP award + teammate level/ping/taken/deaths + first-hit DPS clock)"
+        c"loaded v1.6.0 (v146/v145 compatible + row taken/deaths + DIB cache + reconnect dedup + seed run-total persist)"
             .as_ptr(),
     );
     TOWER_OK
@@ -2550,6 +2691,7 @@ mod tests {
             level,
             ping_ms,
             hp: None,
+            max_hp: None,
             is_dead: false,
         }
     }
@@ -3306,6 +3448,7 @@ mod tests {
             taken_damage,
             deaths,
             last_hp: Some(1000),
+            last_max_hp: Some(1000),
             was_dead: false,
         };
 
@@ -3384,26 +3527,70 @@ mod tests {
             level: Some(100),
             ping_ms: None,
             hp: Some(1000),
+            max_hp: Some(1000),
             is_dead: false,
         };
-        let mate_alive = |hp, is_dead| PolledPlayer {
+        let mate_alive = |hp, max_hp, is_dead| PolledPlayer {
             selector: 2,
             name: "队友".into(),
             level: Some(100),
             ping_ms: Some(30),
             hp: Some(hp),
+            max_hp: Some(max_hp),
             is_dead,
         };
-        s.sync_players(Some(&local), &[mate_alive(1000, false)]);
-        s.sync_players(Some(&local), &[mate_alive(600, false)]); // -400
-        s.sync_players(Some(&local), &[mate_alive(900, false)]); // healed +300 -> ignored
-        s.sync_players(Some(&local), &[mate_alive(0, true)]); // -900, death #1
-        s.sync_players(Some(&local), &[mate_alive(0, true)]); // still dead -> NOT counted again
-        s.sync_players(Some(&local), &[mate_alive(1000, false)]); // revived
-        s.sync_players(Some(&local), &[mate_alive(0, true)]); // -1000, death #2
+        s.sync_players(Some(&local), &[mate_alive(1200, 1200, false)]);
+        // Unequip HP talisman: max_hp 1200->1000 and hp 1200->1000 -> NOT taken damage!
+        s.sync_players(Some(&local), &[mate_alive(1000, 1000, false)]);
+        s.sync_players(Some(&local), &[mate_alive(600, 1000, false)]); // -400
+        s.sync_players(Some(&local), &[mate_alive(900, 1000, false)]); // healed +300 -> ignored
+        s.sync_players(Some(&local), &[mate_alive(0, 1000, true)]); // -900, death #1
+        s.sync_players(Some(&local), &[mate_alive(0, 1000, true)]); // still dead -> NOT counted again
+        s.sync_players(Some(&local), &[mate_alive(1000, 1000, false)]); // revived
+        s.sync_players(Some(&local), &[mate_alive(0, 1000, true)]); // -1000, death #2
 
         let mate = s.players.iter().find(|p| p.selector == 2).unwrap();
         assert_eq!(mate.taken_damage, 2_300);
         assert_eq!(mate.deaths, 2);
+    }
+
+    #[test]
+    fn reconnected_teammate_merges_and_persisted_run_total_parses_cleanly() {
+        let mut s = CombatSession::new(1, 1, 3, 1, Some(1000), None, &[]);
+        let local = polled(1, "我", Some(120), None);
+        let mate_v1 = PolledPlayer {
+            selector: 0x2001,
+            name: "老王".into(),
+            level: Some(150),
+            ping_ms: Some(35),
+            hp: Some(1500),
+            max_hp: Some(1500),
+            is_dead: false,
+        };
+        s.sync_players(Some(&local), &[mate_v1]);
+        s.credit_teammate(0x2001, 8_000);
+
+        // Teammate disconnects and reconnects with a new selector 0x2099 and lower HP
+        let mate_v2 = PolledPlayer {
+            selector: 0x2099,
+            name: "老王".into(),
+            level: Some(150),
+            ping_ms: Some(42),
+            hp: Some(900),
+            max_hp: Some(1500),
+            is_dead: false,
+        };
+        s.sync_players(Some(&local), &[mate_v2]);
+
+        let non_local: Vec<_> = s.players.iter().filter(|p| !p.is_local).collect();
+        assert_eq!(non_local.len(), 1);
+        assert_eq!(non_local[0].selector, 0x2099);
+        assert_eq!(non_local[0].damage, 8_000);
+        assert_eq!(non_local[0].taken_damage, 0); // baseline reset on reconnect
+
+        assert_eq!(parse_persisted_run_total("998877:45200", 998877), Some(45_200));
+        assert_eq!(parse_persisted_run_total("998877:45200", 111111), None);
+        assert_eq!(parse_persisted_run_total("0:100", 0), None);
+        assert_eq!(parse_persisted_run_total("bad", 42), None);
     }
 }
