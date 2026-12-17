@@ -21,7 +21,7 @@ use fromsoftware_shared::FromStatic;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::core::{s, w};
 
-use overlay::{HudSnapshot, PlayerHudRow, StatusGaugeHud, TargetHudInfo};
+use overlay::{HudSnapshot, MvpHudInfo, PlayerHudRow, StatusGaugeHud, TargetHudInfo};
 
 const API_VERSION: u32 = 1;
 const SCOPE_CLIENT_ONLY: u32 = 0;
@@ -230,6 +230,8 @@ struct PolledPlayer {
     name: String,
     level: Option<u32>,
     ping_ms: Option<u32>,
+    hp: Option<i32>,
+    is_dead: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -294,6 +296,10 @@ struct PlayerCombatStats {
     damage: u64,
     hits: u32,
     max_hit: u64,
+    taken_damage: u64,
+    deaths: u32,
+    last_hp: Option<i32>,
+    was_dead: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -309,6 +315,7 @@ struct LastCombatSummary {
     duration_ms: u64,
     finished_at_ms: u64,
     party_rows: Vec<PlayerHudRow>,
+    mvp: Option<MvpHudInfo>,
     header_label: String,
     total_enemy_damage: u64,
 }
@@ -401,15 +408,28 @@ impl CombatSession {
             damage: 0,
             hits: 0,
             max_hit: 0,
+            taken_damage: 0,
+            deaths: 0,
+            last_hp: None,
+            was_dead: false,
         });
         self.players.len() - 1
     }
 
     fn sync_players(&mut self, local_player: Option<&PolledPlayer>, teammates: &[PolledPlayer]) {
         if let Some(local) = local_player {
-            self.ensure_local_slot(local.selector, local.name.clone(), local.level);
+            let idx = self.ensure_local_slot(local.selector, local.name.clone(), local.level);
+            let p = &mut self.players[idx];
+            if !p.was_dead && local.is_dead {
+                p.deaths = p.deaths.saturating_add(1);
+            }
+            p.was_dead = local.is_dead;
+            if let Some(hp) = local.hp {
+                p.last_hp = Some(hp.max(0));
+            }
         }
         for mate in teammates {
+            let hp_clamped = mate.hp.map(|h| h.max(0));
             if let Some(p) = self.players.iter_mut().find(|p| p.selector == mate.selector) {
                 if !mate.name.is_empty() && !mate.name.starts_with("队友") {
                     p.name = mate.name.clone();
@@ -418,6 +438,18 @@ impl CombatSession {
                     p.level = mate.level;
                 }
                 p.ping_ms = mate.ping_ms;
+                if let (Some(prev), Some(cur)) = (p.last_hp, hp_clamped)
+                    && cur < prev
+                {
+                    p.taken_damage = p.taken_damage.saturating_add((prev - cur) as u64);
+                }
+                if hp_clamped.is_some() {
+                    p.last_hp = hp_clamped;
+                }
+                if !p.was_dead && mate.is_dead {
+                    p.deaths = p.deaths.saturating_add(1);
+                }
+                p.was_dead = mate.is_dead;
             } else {
                 let next_color = (self.players.iter().filter(|p| !p.is_local).count() + 1)
                     .min(4) as u8;
@@ -431,6 +463,10 @@ impl CombatSession {
                     damage: 0,
                     hits: 0,
                     max_hit: 0,
+                    taken_damage: 0,
+                    deaths: 0,
+                    last_hp: hp_clamped,
+                    was_dead: mate.is_dead,
                 });
             }
         }
@@ -525,7 +561,7 @@ impl CombatSession {
         (self.player_damage as f64 / duration_secs).round() as u64
     }
 
-    fn build_party_rows(&self, now_ms: u64) -> Vec<PlayerHudRow> {
+    fn build_party_rows(&self, now_ms: u64, mvp_selector: Option<u32>) -> Vec<PlayerHudRow> {
         if self.players.len() <= 1 {
             return Vec::new();
         }
@@ -547,6 +583,7 @@ impl CombatSession {
                 PlayerHudRow {
                     name: p.name.clone(),
                     is_local: p.is_local,
+                    is_mvp: mvp_selector == Some(p.selector),
                     level: p.level,
                     ping_ms: p.ping_ms,
                     damage: p.damage,
@@ -567,6 +604,7 @@ impl CombatSession {
             rows.push(PlayerHudRow {
                 name: "骨灰/异常".to_string(),
                 is_local: false,
+                is_mvp: false,
                 level: None,
                 ping_ms: None,
                 damage: other,
@@ -583,6 +621,110 @@ impl CombatSession {
                 .then_with(|| a.color_idx.cmp(&b.color_idx))
         });
         rows
+    }
+
+    fn compute_mvp(&self) -> Option<(u32, MvpHudInfo)> {
+        if !self.cleared || self.players.len() < 2 {
+            return None;
+        }
+        let team_dmg: u64 = self.players.iter().map(|p| p.damage).sum();
+        if team_dmg == 0 {
+            return None;
+        }
+        let team_taken: u64 = self.players.iter().map(|p| p.taken_damage).sum();
+        let max_dmg = self.players.iter().map(|p| p.damage).max().unwrap_or(0);
+        let max_taken = self.players.iter().map(|p| p.taken_damage).max().unwrap_or(0);
+        let max_deaths = self.players.iter().map(|p| p.deaths).max().unwrap_or(0);
+
+        let score_of = |p: &PlayerCombatStats| -> f64 {
+            let dmg_score = (p.damage as f64 / team_dmg as f64) * 75.0;
+            let taken_score = if team_taken > 0 {
+                (p.taken_damage as f64 / team_taken as f64) * 15.0
+            } else {
+                0.0
+            };
+            let survive_score = if p.deaths == 0 {
+                if p.taken_damage == 0 && p.damage > 0 {
+                    10.0
+                } else {
+                    5.0
+                }
+            } else {
+                0.0
+            };
+            dmg_score + taken_score + survive_score - (p.deaths as f64) * 12.0
+        };
+
+        let mvp = self.players.iter().max_by(|a, b| {
+            score_of(a)
+                .total_cmp(&score_of(b))
+                .then_with(|| a.damage.cmp(&b.damage))
+                .then_with(|| b.deaths.cmp(&a.deaths))
+                .then_with(|| a.taken_damage.cmp(&b.taken_damage))
+                .then_with(|| a.is_local.cmp(&b.is_local))
+        })?;
+
+        let dmg_ratio = mvp.damage as f64 / team_dmg as f64;
+        let title = if mvp.taken_damage == 0 && mvp.deaths == 0 && mvp.damage == max_dmg {
+            "无伤处刑"
+        } else if dmg_ratio >= 0.5 {
+            "绝对核心"
+        } else if max_taken > 0 && mvp.deaths == 0 && mvp.taken_damage == max_taken {
+            "铁壁战神"
+        } else {
+            "本场最佳"
+        };
+
+        let dmg_pct = (dmg_ratio * 100.0).round().clamp(0.0, 100.0) as u8;
+        let summary = if title == "铁壁战神" {
+            format!("承伤 {} · 0倒", format_thousands(mvp.taken_damage))
+        } else {
+            format!("输出{dmg_pct}% · {}倒", mvp.deaths)
+        };
+
+        let others: Vec<&PlayerCombatStats> = self
+            .players
+            .iter()
+            .filter(|p| p.selector != mvp.selector)
+            .collect();
+
+        let sub_award = if max_deaths >= 2 {
+            others
+                .iter()
+                .filter(|p| p.deaths == max_deaths)
+                .max_by(|a, b| b.damage.cmp(&a.damage))
+                .map(|p| format!("地板王 · {} ({}倒)", p.name, p.deaths))
+        } else {
+            None
+        }
+        .or_else(|| {
+            others
+                .iter()
+                .filter(|p| p.taken_damage == 0 && p.deaths == 0 && p.damage > 0)
+                .max_by(|a, b| a.damage.cmp(&b.damage))
+                .map(|p| format!("无伤大神 · {}", p.name))
+        })
+        .or_else(|| {
+            if max_taken > 0 {
+                others
+                    .iter()
+                    .filter(|p| p.taken_damage == max_taken)
+                    .max_by(|a, b| b.deaths.cmp(&a.deaths).then_with(|| a.damage.cmp(&b.damage)))
+                    .map(|p| format!("铜墙铁壁 · {} ({})", p.name, format_thousands(p.taken_damage)))
+            } else {
+                None
+            }
+        });
+
+        Some((
+            mvp.selector,
+            MvpHudInfo {
+                name: mvp.name.clone(),
+                title: title.to_string(),
+                summary,
+                sub_award,
+            },
+        ))
     }
 
     fn finalize(
@@ -604,7 +746,10 @@ impl CombatSession {
         let other_damage = self.total_other_damage();
         let total_all = self.total_all_damage();
         let coop_mode = self.players.len() > 1;
-        let party_rows = self.build_party_rows(end_ms);
+        let mvp_result = self.compute_mvp();
+        let mvp_sel = mvp_result.as_ref().map(|(sel, _)| *sel);
+        let mvp_info = mvp_result.map(|(_, info)| info);
+        let party_rows = self.build_party_rows(end_ms, mvp_sel);
 
         let team_dps = (total_all as f64 / duration_secs).round() as u64;
         let local_dps = (self.player_damage as f64 / duration_secs).round() as u64;
@@ -615,8 +760,12 @@ impl CombatSession {
                 .take(4)
                 .map(|r| format!("{} {}({}%)", r.name, format_thousands(r.damage), r.share_pct))
                 .collect();
+            let mvp_suffix = mvp_info
+                .as_ref()
+                .map(|m| format!(" ｜ MVP: {}（{}）", m.name, m.title))
+                .unwrap_or_default();
             format!(
-                "{prefix} ｜ 队伍总伤 {} ｜ {} ｜ {dur_text}",
+                "{prefix} ｜ 队伍总伤 {} ｜ {} ｜ {dur_text}{mvp_suffix}",
                 format_thousands(total_all),
                 top_parts.join(" · ")
             )
@@ -652,7 +801,11 @@ impl CombatSession {
                 .iter()
                 .map(|r| format!("{}:{}({}%)", r.name, r.damage, r.share_pct))
                 .collect();
-            format!(" party=[{}]", parts.join(","))
+            let mvp_log = mvp_info
+                .as_ref()
+                .map(|m| format!(" mvp={}:{}", m.name, m.title))
+                .unwrap_or_default();
+            format!(" party=[{}]{mvp_log}", parts.join(","))
         } else {
             String::new()
         };
@@ -695,6 +848,7 @@ impl CombatSession {
             duration_ms,
             finished_at_ms,
             party_rows,
+            mvp: mvp_info,
             header_label,
             total_enemy_damage: total_all,
         };
@@ -807,8 +961,15 @@ impl MeterState {
             return;
         };
         if hit.target_is_player != 0 {
-            s.player_taken_damage = s.player_taken_damage.saturating_add(hit.damage as u64);
+            let dmg = hit.damage as u64;
+            s.player_taken_damage = s.player_taken_damage.saturating_add(dmg);
             s.player_taken_hits = s.player_taken_hits.saturating_add(1);
+            let (sel, name, level) = self.cached_local_player.as_ref().map_or_else(
+                || (u32::MAX, "我".to_string(), None),
+                |p| (p.selector, p.name.clone(), p.level),
+            );
+            let idx = s.ensure_local_slot(sel, name, level);
+            s.players[idx].taken_damage = s.players[idx].taken_damage.saturating_add(dmg);
         } else {
             if s.start_ms.is_none() && self.last_uptime_ms > 0 {
                 s.start_ms = Some(self.last_uptime_ms);
@@ -1020,7 +1181,7 @@ impl MeterState {
             };
             let dur_ms = now.saturating_sub(s.start_ms.unwrap_or(now));
             let display_dur_ms = (dur_ms / 100) * 100;
-            let party_rows = s.build_party_rows(now);
+            let party_rows = s.build_party_rows(now, None);
             let coop = party_rows.len() > 1;
             let total_all = s.total_all_damage();
             let duration_secs = (dur_ms.max(100) as f64) / 1000.0;
@@ -1050,6 +1211,7 @@ impl MeterState {
                 run_player_damage: self.run_total_damage.saturating_add(s.player_damage),
                 duration_ms: display_dur_ms,
                 party_rows,
+                mvp: None,
                 target,
             };
         }
@@ -1077,6 +1239,7 @@ impl MeterState {
                 run_player_damage: last.run_player_damage,
                 duration_ms: last.duration_ms,
                 party_rows: last.party_rows.clone(),
+                mvp: last.mvp.clone(),
                 target,
             };
         }
@@ -1812,11 +1975,15 @@ fn read_live_world() -> LiveWorldPoll {
         .or_else(|| safe_read_player_game_name(player))
         .unwrap_or_else(|| "我".to_string());
     let local_level = safe_read_player_level(player);
+    let local_hp = player.chr_ins.modules.data.hp;
+    let local_dead = local_hp <= 0 || player.chr_ins.chr_flags1c5.death_flag();
     poll.local_player = Some(PolledPlayer {
         selector: local_sel,
         name: local_name,
         level: local_level,
         ping_ms: None,
+        hp: Some(local_hp.max(0)),
+        is_dead: local_dead,
     });
 
     let mut ally_selectors: HashSet<u32> = HashSet::new();
@@ -1848,7 +2015,9 @@ fn read_live_world() -> LiveWorldPoll {
             if sel == local_sel || !ally_selectors.insert(sel) {
                 continue;
             }
-            if mate.chr_ins.modules.data.hp > 0 && !mate.chr_ins.chr_flags1c5.death_flag() {
+            let mate_hp = mate.chr_ins.modules.data.hp;
+            let mate_dead = mate_hp <= 0 || mate.chr_ins.chr_flags1c5.death_flag();
+            if !mate_dead {
                 let q = mate.chr_ins.modules.physics.position;
                 teammate_positions.push((sel, [q.0, q.1, q.2]));
             }
@@ -1866,6 +2035,8 @@ fn read_live_world() -> LiveWorldPoll {
                 name,
                 level,
                 ping_ms,
+                hp: Some(mate_hp.max(0)),
+                is_dead: mate_dead,
             });
         }
 
@@ -2301,7 +2472,7 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
 
     let desc = TowerModDesc {
         id: c"community.combat_damage".as_ptr(),
-        version: c"1.4.4".as_ptr(),
+        version: c"1.5.0".as_ptr(),
         name: c"弱点侦测 & 伤害统计".as_ptr(),
         author: c"蓝波大人".as_ptr(),
         scope: SCOPE_CLIENT_ONLY,
@@ -2331,7 +2502,7 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
 
     (api_ref.log_message)(
         handle,
-        c"loaded v1.4.4 (v146/v145 compatible + coop player level & SteamNetworkingMessages ping + first-hit DPS clock)"
+        c"loaded v1.5.0 (v146/v145 compatible + coop MVP award + teammate level/ping/taken/deaths + first-hit DPS clock)"
             .as_ptr(),
     );
     TOWER_OK
@@ -2378,6 +2549,8 @@ mod tests {
             name: name.into(),
             level,
             ping_ms,
+            hp: None,
+            is_dead: false,
         }
     }
 
@@ -3116,5 +3289,121 @@ mod tests {
         let second = meter.build_hud_snapshot(21_000);
         assert_eq!(second.player_damage, 2_500);
         assert_eq!(second.run_player_damage, 7_500);
+    }
+
+    #[test]
+    fn coop_mvp_plan_a_scoring_titles_and_sub_awards() {
+        let make_player = |sel, name: &str, is_local, damage, taken_damage, deaths| PlayerCombatStats {
+            selector: sel,
+            name: name.into(),
+            is_local,
+            level: Some(150),
+            ping_ms: (!is_local).then_some(40),
+            color_idx: if is_local { 0 } else { 1 },
+            damage,
+            hits: 10,
+            max_hit: damage,
+            taken_damage,
+            deaths,
+            last_hp: Some(1000),
+            was_dead: false,
+        };
+
+        // Single-player never gets MVP
+        let mut solo = CombatSession::new(1, 1, 3, 1, Some(1000), None, &[]);
+        solo.cleared = true;
+        solo.players = vec![make_player(1, "我", true, 10_000, 0, 0)];
+        assert!(solo.compute_mvp().is_none());
+
+        // Defeat never gets MVP
+        let mut defeat = CombatSession::new(2, 1, 3, 1, Some(1000), None, &[]);
+        defeat.cleared = false;
+        defeat.players = vec![
+            make_player(1, "我", true, 6_000, 500, 0),
+            make_player(2, "队友", false, 4_000, 1_500, 0),
+        ];
+        assert!(defeat.compute_mvp().is_none());
+
+        // 1. 无伤处刑 + 铜墙铁壁
+        let mut s1 = CombatSession::new(3, 2, 3, 1, Some(1000), None, &[]);
+        s1.cleared = true;
+        s1.players = vec![
+            make_player(1, "小调香", true, 12_000, 0, 0),
+            make_player(2, "赌徒队友", false, 8_000, 4_820, 0),
+        ];
+        let (sel1, mvp1) = s1.compute_mvp().expect("mvp1");
+        assert_eq!(sel1, 1);
+        assert_eq!(mvp1.title, "无伤处刑");
+        assert_eq!(mvp1.summary, "输出60% · 0倒");
+        assert_eq!(mvp1.sub_award.as_deref(), Some("铜墙铁壁 · 赌徒队友 (4,820)"));
+
+        // 2. 绝对核心 + 地板王 (takes priority over 铜墙铁壁/无伤大神)
+        let mut s2 = CombatSession::new(4, 2, 3, 1, Some(1000), None, &[]);
+        s2.cleared = true;
+        s2.players = vec![
+            make_player(1, "我", true, 20_000, 1_000, 0),
+            make_player(2, "倒地王", false, 5_000, 3_000, 3),
+            make_player(3, "无伤哥", false, 5_000, 0, 0),
+        ];
+        let (_, mvp2) = s2.compute_mvp().expect("mvp2");
+        assert_eq!(mvp2.title, "绝对核心");
+        assert_eq!(mvp2.sub_award.as_deref(), Some("地板王 · 倒地王 (3倒)"));
+
+        // 3. 铁壁战神 (tank wins MVP over glass cannon with slightly less dmg/more deaths)
+        let mut s3 = CombatSession::new(5, 2, 3, 1, Some(1000), None, &[]);
+        s3.cleared = true;
+        s3.players = vec![
+            make_player(1, "坦克", true, 4_500, 5_000, 0), // 33.75 + 12.5 + 5 = 51.25
+            make_player(2, "输出", false, 5_500, 1_000, 1), // 41.25 + 2.5 + 0 - 12 = 31.75
+        ];
+        let (_, mvp3) = s3.compute_mvp().expect("mvp3");
+        assert_eq!(mvp3.name, "坦克");
+        assert_eq!(mvp3.title, "铁壁战神");
+        assert_eq!(mvp3.summary, "承伤 5,000 · 0倒");
+
+        // 4. 本场最佳 (3-way close split) + 无伤大神
+        let mut s4 = CombatSession::new(6, 2, 3, 1, Some(1000), None, &[]);
+        s4.cleared = true;
+        s4.players = vec![
+            make_player(1, "一号", true, 3_600, 500, 0),
+            make_player(2, "二号", false, 3_200, 4_000, 1),
+            make_player(3, "三号", false, 3_200, 0, 0),
+        ];
+        let (_, mvp4) = s4.compute_mvp().expect("mvp4");
+        assert_eq!(mvp4.name, "三号"); // 24 + 0 + 10 = 34 vs 一号 27 + 1.67 + 5 = 33.67
+        assert_eq!(mvp4.title, "本场最佳");
+        assert_eq!(mvp4.sub_award.as_deref(), Some("铜墙铁壁 · 二号 (4,000)"));
+    }
+
+    #[test]
+    fn teammate_taken_damage_and_death_rising_edge_track_cleanly() {
+        let mut s = CombatSession::new(1, 1, 1, 1, Some(1000), None, &[]);
+        let local = PolledPlayer {
+            selector: 1,
+            name: "我".into(),
+            level: Some(100),
+            ping_ms: None,
+            hp: Some(1000),
+            is_dead: false,
+        };
+        let mate_alive = |hp, is_dead| PolledPlayer {
+            selector: 2,
+            name: "队友".into(),
+            level: Some(100),
+            ping_ms: Some(30),
+            hp: Some(hp),
+            is_dead,
+        };
+        s.sync_players(Some(&local), &[mate_alive(1000, false)]);
+        s.sync_players(Some(&local), &[mate_alive(600, false)]); // -400
+        s.sync_players(Some(&local), &[mate_alive(900, false)]); // healed +300 -> ignored
+        s.sync_players(Some(&local), &[mate_alive(0, true)]); // -900, death #1
+        s.sync_players(Some(&local), &[mate_alive(0, true)]); // still dead -> NOT counted again
+        s.sync_players(Some(&local), &[mate_alive(1000, false)]); // revived
+        s.sync_players(Some(&local), &[mate_alive(0, true)]); // -1000, death #2
+
+        let mate = s.players.iter().find(|p| p.selector == 2).unwrap();
+        assert_eq!(mate.taken_damage, 2_300);
+        assert_eq!(mate.deaths, 2);
     }
 }

@@ -56,12 +56,21 @@ use windows::core::{BOOL, w};
 pub(crate) struct PlayerHudRow {
     pub name: String,
     pub is_local: bool,
+    pub is_mvp: bool,
     pub level: Option<u32>,
     pub ping_ms: Option<u32>,
     pub damage: u64,
     pub dps: u64,
     pub share_pct: u8,
     pub color_idx: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MvpHudInfo {
+    pub name: String,
+    pub title: String,
+    pub summary: String,
+    pub sub_award: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,6 +116,7 @@ pub(crate) struct HudSnapshot {
     pub run_player_damage: u64,
     pub duration_ms: u64,
     pub party_rows: Vec<PlayerHudRow>,
+    pub mvp: Option<MvpHudInfo>,
     pub target: Option<TargetHudInfo>,
 }
 
@@ -472,8 +482,19 @@ impl Renderer {
         let mut share_y = 0.0;
         let mut team_sum_y = 0.0;
         let mut party_rows_y = 0.0;
+        let mut mvp_box_y = 0.0;
+        let mut mvp_sub_y = 0.0;
+        let show_mvp = coop_mode && !snap.in_combat && snap.mvp.is_some();
 
         if coop_mode {
+            if let Some(mvp) = snap.mvp.as_ref().filter(|_| !snap.in_combat) {
+                mvp_box_y = cursor_y;
+                cursor_y += 22.0 * s + 4.0 * s;
+                if mvp.sub_award.is_some() {
+                    mvp_sub_y = cursor_y;
+                    cursor_y += 15.0 * s + 3.0 * s;
+                }
+            }
             team_sum_y = cursor_y;
             cursor_y += 20.0 * s;
             party_rows_y = cursor_y;
@@ -813,6 +834,41 @@ impl Renderer {
             self.draw_text(&l_head, pad_x + 12.0 * s, header_y, &b_gold, &text_shadow, s);
 
             if coop_mode {
+                if show_mvp && let Some(mvp) = &snap.mvp {
+                    let mvp_rect = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: pad_x,
+                            top: mvp_box_y,
+                            right: cw - pad_x,
+                            bottom: mvp_box_y + 22.0 * s,
+                        },
+                        radiusX: 3.0 * s,
+                        radiusY: 3.0 * s,
+                    };
+                    let mvp_bg = self.brush(rgba(222, 182, 96, 0.16))?;
+                    let mvp_bd = self.brush(rgba(232, 198, 120, 0.64))?;
+                    unsafe {
+                        self.dc_rt.FillRoundedRectangle(&mvp_rect, &mvp_bg);
+                        self.dc_rt.DrawRoundedRectangle(&mvp_rect, &mvp_bd, 0.9 * s, None);
+                    }
+                    let inner_pad = 7.0 * s;
+                    let (l_sum, sum_w, _) =
+                        self.layout(&mvp.summary, &fmts.gauge_lbl, inner_w * 0.45, 16.0 * s)?;
+                    let sum_x = cw - pad_x - inner_pad - sum_w;
+                    self.draw_text(&l_sum, sum_x, mvp_box_y + 3.5 * s, &b_parchment, &text_shadow, s);
+
+                    let left_txt = format!("★ MVP · {} · {}", mvp.name, mvp.title);
+                    let left_max_w = (sum_x - (pad_x + inner_pad) - 6.0 * s).max(40.0);
+                    let (l_left, _, _) =
+                        self.layout(&left_txt, &fmts.gauge_lbl, left_max_w, 16.0 * s)?;
+                    self.draw_text(&l_left, pad_x + inner_pad, mvp_box_y + 3.5 * s, &b_gold, &text_shadow, s);
+
+                    if let Some(sub) = &mvp.sub_award {
+                        let (l_sub, _, _) = self.layout(sub, &fmts.gauge_lbl, inner_w, 15.0 * s)?;
+                        self.draw_text(&l_sub, pad_x + 2.0 * s, mvp_sub_y, &b_subtle, &text_shadow, s);
+                    }
+                }
+
                 let total_team = snap.total_enemy_damage.max(snap.player_damage);
                 let team_dmg_str = format!("队伍总伤 {}", format_thousands(total_team));
                 let team_dps_str = format!("队伍秒伤 {}/s", format_thousands(snap.dps));
@@ -881,8 +937,19 @@ impl Renderer {
                         }
 
                         let name_max_w = (meta_left_x - pad_x - 6.0 * s).max(40.0);
-                        let name_brush = if row.is_local { &b_parchment } else { &b_muted };
-                        let (l_name, _, _) = self.layout(&row.name, &fmts.party_name, name_max_w, 17.0 * s)?;
+                        let name_brush = if row.is_mvp {
+                            &b_gold
+                        } else if row.is_local {
+                            &b_parchment
+                        } else {
+                            &b_muted
+                        };
+                        let display_name = if row.is_mvp {
+                            format!("★ {}", row.name)
+                        } else {
+                            row.name.clone()
+                        };
+                        let (l_name, _, _) = self.layout(&display_name, &fmts.party_name, name_max_w, 17.0 * s)?;
                         self.draw_text(&l_name, pad_x, ry, name_brush, &text_shadow, s);
 
                         let sub_row_y = ry + 15.5 * s;
