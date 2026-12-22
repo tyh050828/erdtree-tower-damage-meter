@@ -2,9 +2,10 @@
 //! 右上角实时 HUD 浮窗（单人/无缝联机分人伤害排行 + 实时秒伤 + 锁定弱点侦测）。
 //! 基于 Erdtree Tower Plugin SDK v1 (`erdtree_tower_api_v1.h`)，`scope = TOWER_SCOPE_CLIENT_ONLY`。
 
+mod config;
 mod overlay;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{CString, c_char, c_void};
 use std::mem::offset_of;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -18,7 +19,12 @@ use eldenring::cs::{
 };
 use eldenring::dltx::DLString;
 use fromsoftware_shared::FromStatic;
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::core::{s, w};
 
 use overlay::{HudSnapshot, MvpHudInfo, PlayerHudRow, StatusGaugeHud, TargetHudInfo};
@@ -37,6 +43,12 @@ const DAMAGE_TYPE_LABELS: [&str; 8] = ["标准", "斩击", "打击", "突刺", "
 const STATUS_LABELS: [&str; 5] = ["出血", "冻伤", "腐败", "中毒", "催眠"];
 const STATUS_IMMUNITY_SPEFFECTS: [i32; 5] = [90020, 90040, 90010, 90000, 90060];
 const RUN_TOTAL_STATE_KEY: &str = "combat_damage_meter:run_total";
+const RECENT_DPS_WINDOW_MS: u64 = 5_000;
+const DPS_HISTORY_SAMPLE_MS: u64 = 500;
+const DPS_HISTORY_MAX_POINTS: usize = 32;
+const MAX_HIT_HIGHLIGHT_MS: u64 = 1_200;
+const WEAK_CHANGE_NOTE_MS: u64 = 6_000;
+const CF_UNICODETEXT: u32 = 13;
 
 #[repr(C)]
 pub struct TowerModDesc {
@@ -306,21 +318,40 @@ struct PlayerCombatStats {
 }
 
 #[derive(Debug, Clone)]
+struct FightHistoryEntry {
+    fight_index: u32,
+    act: u8,
+    room_label: &'static str,
+    cleared: bool,
+    player_damage: u64,
+    total_damage: u64,
+    dps: u64,
+    taken_damage: u64,
+    dodges: u32,
+    duration_ms: u64,
+    mvp_name: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 struct LastCombatSummary {
     player_damage: u64,
     other_enemy_damage: u64,
     dps: u64,
+    peak_dps: u64,
     max_hit: u64,
     hits: u32,
+    dodges: u32,
     taken_damage: u64,
     taken_hits: u32,
     run_player_damage: u64,
     duration_ms: u64,
     finished_at_ms: u64,
+    dps_history: Vec<u32>,
     party_rows: Vec<PlayerHudRow>,
     mvp: Option<MvpHudInfo>,
     header_label: String,
     total_enemy_damage: u64,
+    report_text: String,
 }
 
 #[derive(Debug, Clone)]
@@ -338,8 +369,14 @@ struct CombatSession {
     other_enemy_damage: u64,
     player_hits: u32,
     max_player_hit: i32,
+    new_max_hit_at_ms: Option<u64>,
     player_taken_damage: u64,
     player_taken_hits: u32,
+    dodges: u32,
+    recent_hits: VecDeque<(u64, u64)>,
+    peak_dps: u64,
+    dps_history: Vec<u32>,
+    last_history_sample_ms: u64,
     players: Vec<PlayerCombatStats>,
     enemy_hp: HashMap<u32, i32>,
     local_unmatched_hit_dmg: u64,
@@ -371,8 +408,14 @@ impl CombatSession {
             other_enemy_damage: 0,
             player_hits: 0,
             max_player_hit: 0,
+            new_max_hit_at_ms: None,
             player_taken_damage: 0,
             player_taken_hits: 0,
+            dodges: 0,
+            recent_hits: VecDeque::new(),
+            peak_dps: 0,
+            dps_history: Vec::new(),
+            last_history_sample_ms: 0,
             players: Vec::new(),
             enemy_hp: HashMap::new(),
             local_unmatched_hit_dmg: 0,
@@ -609,6 +652,65 @@ impl CombatSession {
         let duration_ms = now_ms.saturating_sub(self.start_ms.unwrap_or(now_ms));
         let duration_secs = (duration_ms.max(100) as f64) / 1000.0;
         (self.player_damage as f64 / duration_secs).round() as u64
+    }
+
+    fn record_recent_damage(&mut self, now_ms: u64, dmg: u64) {
+        if dmg == 0 || now_ms == 0 {
+            return;
+        }
+        self.recent_hits.push_back((now_ms, dmg));
+        let cutoff = now_ms.saturating_sub(RECENT_DPS_WINDOW_MS);
+        while self.recent_hits.front().is_some_and(|(ts, _)| *ts < cutoff) {
+            self.recent_hits.pop_front();
+        }
+        let rdps = self.recent_dps(now_ms);
+        if rdps > self.peak_dps {
+            self.peak_dps = rdps;
+        }
+    }
+
+    fn recent_dps(&self, now_ms: u64) -> u64 {
+        if self.recent_hits.is_empty() {
+            return 0;
+        }
+        let cutoff = now_ms.saturating_sub(RECENT_DPS_WINDOW_MS);
+        let sum: u64 = self
+            .recent_hits
+            .iter()
+            .filter(|(ts, _)| *ts >= cutoff)
+            .map(|(_, d)| *d)
+            .sum();
+        let elapsed = self
+            .start_ms
+            .map_or(RECENT_DPS_WINDOW_MS, |s| now_ms.saturating_sub(s))
+            .clamp(500, RECENT_DPS_WINDOW_MS);
+        ((sum as f64) / (elapsed as f64 / 1000.0)).round() as u64
+    }
+
+    fn sample_dps_history(&mut self, now_ms: u64) {
+        let Some(start) = self.start_ms else {
+            return;
+        };
+        if now_ms < start {
+            return;
+        }
+        if self.last_history_sample_ms > 0
+            && now_ms.saturating_sub(self.last_history_sample_ms) < DPS_HISTORY_SAMPLE_MS
+        {
+            return;
+        }
+        self.last_history_sample_ms = now_ms;
+        let sample_val = if self.players.len() > 1 {
+            let dur_secs = (now_ms.saturating_sub(start).max(100) as f64) / 1000.0;
+            (self.total_all_damage() as f64 / dur_secs).round() as u64
+        } else {
+            self.recent_dps(now_ms).max(self.live_dps(now_ms))
+        };
+        let clamped = sample_val.min(u32::MAX as u64) as u32;
+        if self.dps_history.len() >= DPS_HISTORY_MAX_POINTS {
+            self.dps_history.remove(0);
+        }
+        self.dps_history.push(clamped);
     }
 
     fn build_party_rows(&self, now_ms: u64, mvp_selector: Option<u32>) -> Vec<PlayerHudRow> {
@@ -894,17 +996,21 @@ impl CombatSession {
             player_damage: self.player_damage,
             other_enemy_damage: other_damage,
             dps: if coop_mode { team_dps } else { local_dps },
+            peak_dps: self.peak_dps.max(if coop_mode { team_dps } else { local_dps }),
             max_hit,
             hits: self.player_hits,
+            dodges: self.dodges,
             taken_damage: self.player_taken_damage,
             taken_hits: self.player_taken_hits,
             run_player_damage,
             duration_ms,
             finished_at_ms,
+            dps_history: self.dps_history.clone(),
             party_rows,
             mvp: mvp_info,
             header_label,
             total_enemy_damage: total_all,
+            report_text: banner.clone(),
         };
 
         (FinishedReport { banner, log_line }, summary)
@@ -920,11 +1026,20 @@ struct MeterState {
     run_seed: u64,
     loaded_seed: Option<u64>,
     run_total_damage: u64,
+    run_dodges: u32,
+    run_history: Vec<FightHistoryEntry>,
     active: Option<CombatSession>,
     last_finished: Option<LastCombatSummary>,
     cached_local_player: Option<PolledPlayer>,
     cached_teammates: Vec<PolledPlayer>,
     cached_target: Option<TargetHudInfo>,
+    status_track_selector: Option<u32>,
+    prev_status_buildup: [i32; 7],
+    prev_status_max: [i32; 7],
+    status_procs: [u8; 7],
+    weak_track_selector: Option<u32>,
+    prev_primary_weak: Option<String>,
+    weak_change_note: Option<(String, u64)>,
     last_diag_key: Option<(u32, i32, u8)>,
     last_none_sig: Option<(bool, bool, bool, bool, usize, usize, Option<String>)>,
     last_roster_key: Vec<(u32, String)>,
@@ -941,11 +1056,20 @@ impl Default for MeterState {
             run_seed: 0,
             loaded_seed: None,
             run_total_damage: 0,
+            run_dodges: 0,
+            run_history: Vec::new(),
             active: None,
             last_finished: None,
             cached_local_player: None,
             cached_teammates: Vec::new(),
             cached_target: None,
+            status_track_selector: None,
+            prev_status_buildup: [0; 7],
+            prev_status_max: [0; 7],
+            status_procs: [0; 7],
+            weak_track_selector: None,
+            prev_primary_weak: None,
+            weak_change_note: None,
             last_diag_key: None,
             last_none_sig: None,
             last_roster_key: Vec::new(),
@@ -956,7 +1080,35 @@ impl Default for MeterState {
 impl MeterState {
     fn finalize_session(&mut self, session: CombatSession, end_ms: u64) -> (FinishedReport, LastCombatSummary) {
         self.run_total_damage = self.run_total_damage.saturating_add(session.player_damage);
-        session.finalize(end_ms, end_ms, self.run_total_damage)
+        let fight_index = session.fight_index;
+        let act = session.act;
+        let room_label = room_kind_label(session.room_kind);
+        let cleared = session.cleared;
+        let (rep, sum) = session.finalize(end_ms, end_ms, self.run_total_damage);
+        self.run_history.push(FightHistoryEntry {
+            fight_index,
+            act,
+            room_label,
+            cleared,
+            player_damage: sum.player_damage,
+            total_damage: sum.total_enemy_damage,
+            dps: sum.dps,
+            taken_damage: sum.taken_damage,
+            dodges: sum.dodges,
+            duration_ms: sum.duration_ms,
+            mvp_name: sum.mvp.as_ref().map(|m| m.name.clone()),
+        });
+        (rep, sum)
+    }
+
+    fn reset_target_trackers(&mut self) {
+        self.status_track_selector = None;
+        self.prev_status_buildup = [0; 7];
+        self.prev_status_max = [0; 7];
+        self.status_procs = [0; 7];
+        self.weak_track_selector = None;
+        self.prev_primary_weak = None;
+        self.weak_change_note = None;
     }
 
     fn on_run_start(&mut self) -> Option<FinishedReport> {
@@ -973,7 +1125,10 @@ impl MeterState {
         self.run_seed = 0;
         self.loaded_seed = None;
         self.run_total_damage = 0;
+        self.run_dodges = 0;
+        self.run_history.clear();
         self.cached_target = None;
+        self.reset_target_trackers();
         self.last_diag_key = None;
         self.last_none_sig = None;
         self.last_roster_key.clear();
@@ -991,6 +1146,7 @@ impl MeterState {
         self.in_run = ctx.snapshot.active != 0;
         self.fight_index = self.fight_index.saturating_add(1);
         self.last_finished = None;
+        self.reset_target_trackers();
         self.last_diag_key = None;
         self.last_none_sig = None;
         self.active = Some(CombatSession::new(
@@ -1010,6 +1166,14 @@ impl MeterState {
         self.last_diag_key = None;
         if let Some(s) = self.active.as_mut() {
             s.cleared = true;
+        }
+    }
+
+    fn on_player_dodge(&mut self, uptime_ms: u64) {
+        self.last_uptime_ms = self.last_uptime_ms.max(uptime_ms);
+        self.run_dodges = self.run_dodges.saturating_add(1);
+        if let Some(s) = self.active.as_mut() {
+            s.dodges = s.dodges.saturating_add(1);
         }
     }
 
@@ -1038,7 +1202,13 @@ impl MeterState {
                 let dmg = hit.damage as u64;
                 s.player_damage = s.player_damage.saturating_add(dmg);
                 s.player_hits = s.player_hits.saturating_add(1);
-                s.max_player_hit = s.max_player_hit.max(hit.damage);
+                if hit.damage > s.max_player_hit {
+                    if s.max_player_hit > 0 {
+                        s.new_max_hit_at_ms = Some(self.last_uptime_ms);
+                    }
+                    s.max_player_hit = hit.damage;
+                }
+                s.record_recent_damage(self.last_uptime_ms, dmg);
                 s.local_unmatched_hit_dmg = s.local_unmatched_hit_dmg.saturating_add(dmg);
                 let (sel, name, level) = self.cached_local_player.as_ref().map_or_else(
                     || (u32::MAX, "我".to_string(), None),
@@ -1052,6 +1222,7 @@ impl MeterState {
                 let dmg = hit.damage as u64;
                 s.other_enemy_damage = s.other_enemy_damage.saturating_add(dmg);
                 s.other_unmatched_hit_dmg = s.other_unmatched_hit_dmg.saturating_add(dmg);
+                s.record_recent_damage(self.last_uptime_ms, dmg);
             }
         }
     }
@@ -1081,6 +1252,9 @@ impl MeterState {
                 }
                 if s.start_ms.is_none() && s.total_all_damage() > 0 {
                     s.start_ms = Some(ctx.uptime_ms);
+                }
+                if !s.cleared && s.start_ms.is_some() {
+                    s.sample_dps_history(ctx.uptime_ms);
                 }
                 if s.cleared {
                     if s.end_ms.is_none() {
@@ -1166,11 +1340,54 @@ impl MeterState {
 
         if let Some(res) = poll.target.filter(|t| t.is_locked) {
             self.last_none_sig = None;
-            self.cached_target = Some(build_target_hud_info(
+            let mut target_hud = build_target_hud_info(
                 res.name.clone(),
                 res.is_locked,
                 &res.profile,
-            ));
+            );
+            // Status proc detection on the same locked target
+            if self.status_track_selector != Some(res.selector) {
+                self.status_track_selector = Some(res.selector);
+                self.prev_status_buildup = [0; 7];
+                self.prev_status_max = [0; 7];
+                self.status_procs = [0; 7];
+            }
+            for g in &mut target_hud.status_gauges {
+                let k = (g.kind as usize).min(6);
+                let prev_b = self.prev_status_buildup[k];
+                let prev_m = self.prev_status_max[k];
+                if prev_m > 0
+                    && prev_b >= (prev_m * 6 / 10).max(1)
+                    && (g.max > prev_m + 10 || (g.buildup == 0 && prev_b >= prev_m * 85 / 100))
+                {
+                    self.status_procs[k] = self.status_procs[k].saturating_add(1);
+                }
+                self.prev_status_buildup[k] = g.buildup;
+                self.prev_status_max[k] = g.max;
+                g.procs = self.status_procs[k];
+            }
+
+            // Phase-change primary weakness shift detection
+            let cur_primary = target_hud.weak_tags.first().map(|(lbl, _)| {
+                lbl.split_whitespace().next().unwrap_or(lbl.as_str()).to_string()
+            });
+            if self.weak_track_selector != Some(res.selector) {
+                self.weak_track_selector = Some(res.selector);
+                self.prev_primary_weak = cur_primary;
+                self.weak_change_note = None;
+            } else if let (Some(prev), Some(cur)) = (&self.prev_primary_weak, &cur_primary)
+                && prev != cur
+            {
+                self.weak_change_note = Some((
+                    format!("阶段弱点变更：{prev} → {cur}"),
+                    self.last_uptime_ms,
+                ));
+                self.prev_primary_weak = Some(cur.clone());
+            } else if cur_primary.is_some() {
+                self.prev_primary_weak = cur_primary;
+            }
+
+            self.cached_target = Some(target_hud);
             let key = (res.selector, res.npc_param_id, res.source_layer);
             if self.last_diag_key != Some(key) {
                 self.last_diag_key = Some(key);
@@ -1231,7 +1448,12 @@ impl MeterState {
         if !self.in_run || !self.hud_visible {
             return HudSnapshot::default();
         }
-        let target = self.cached_target.clone();
+        let mut target = self.cached_target.clone();
+        let weak_change_note = self
+            .weak_change_note
+            .as_ref()
+            .filter(|(_, ts)| uptime_ms.saturating_sub(*ts) < WEAK_CHANGE_NOTE_MS)
+            .map(|(note, _)| note.clone());
 
         if let Some(s) = self.active.as_ref() {
             let now = if s.cleared {
@@ -1246,6 +1468,19 @@ impl MeterState {
             let total_all = s.total_all_damage();
             let duration_secs = (dur_ms.max(100) as f64) / 1000.0;
             let team_dps = (total_all as f64 / duration_secs).round() as u64;
+            let recent_dps = s.recent_dps(now);
+            let active_dps = if coop { team_dps } else { s.live_dps(now) };
+            let ttk_basis = if recent_dps > 0 { recent_dps } else { active_dps };
+            if let Some(t) = target.as_mut()
+                && !s.cleared
+                && t.hp > 0
+                && ttk_basis > 0
+            {
+                t.ttk_secs = Some(((t.hp as f64 / ttk_basis as f64).ceil() as u32).clamp(1, 9999));
+            }
+            let new_max_hit_highlight = s
+                .new_max_hit_at_ms
+                .is_some_and(|ts| uptime_ms.saturating_sub(ts) < MAX_HIT_HIGHLIGHT_MS);
             let header_label = if coop {
                 format!(
                     "第{}幕 · {} ({}人联机)",
@@ -1263,13 +1498,19 @@ impl MeterState {
                 player_damage: if coop { total_all } else { s.player_damage },
                 total_enemy_damage: total_all,
                 other_enemy_damage: s.total_other_damage(),
-                dps: if coop { team_dps } else { s.live_dps(now) },
+                dps: active_dps,
+                recent_dps,
+                peak_dps: s.peak_dps.max(active_dps),
                 max_hit: s.max_player_hit.max(0) as u64,
+                new_max_hit_highlight,
                 hits: s.player_hits,
+                dodges: s.dodges,
                 taken_damage: s.player_taken_damage,
                 taken_hits: s.player_taken_hits,
                 run_player_damage: self.run_total_damage.saturating_add(s.player_damage),
                 duration_ms: display_dur_ms,
+                weak_change_note,
+                dps_history: s.dps_history.clone(),
                 party_rows,
                 mvp: None,
                 target,
@@ -1292,12 +1533,18 @@ impl MeterState {
                 total_enemy_damage: last.total_enemy_damage,
                 other_enemy_damage: last.other_enemy_damage,
                 dps: last.dps,
+                recent_dps: 0,
+                peak_dps: last.peak_dps,
                 max_hit: last.max_hit,
+                new_max_hit_highlight: false,
                 hits: last.hits,
+                dodges: last.dodges,
                 taken_damage: last.taken_damage,
                 taken_hits: last.taken_hits,
                 run_player_damage: last.run_player_damage,
                 duration_ms: last.duration_ms,
+                weak_change_note,
+                dps_history: last.dps_history.clone(),
                 party_rows: last.party_rows.clone(),
                 mvp: last.mvp.clone(),
                 target,
@@ -1310,6 +1557,8 @@ impl MeterState {
                 in_combat: false,
                 header_label: "目标侦测".to_string(),
                 run_player_damage: self.run_total_damage,
+                dodges: self.run_dodges,
+                weak_change_note,
                 target: Some(t),
                 ..Default::default()
             };
@@ -1440,6 +1689,7 @@ fn build_target_hud_info(
         is_locked,
         hp: profile.hp,
         max_hp: profile.max_hp,
+        ttk_secs: None,
         poise_cur_tenths,
         poise_max_tenths,
         poise_recover_tenths,
@@ -1483,6 +1733,7 @@ fn build_status_gauges(profile: &EnemyResistProfile) -> Vec<StatusGaugeHud> {
             kind: kind as u8,
             buildup,
             max: mod_max,
+            procs: 0,
         };
         if buildup > 0 {
             let ratio = buildup as f32 / mod_max.max(1) as f32;
@@ -1511,6 +1762,7 @@ fn build_status_gauges(profile: &EnemyResistProfile) -> Vec<StatusGaugeHud> {
                         kind,
                         buildup,
                         max: mod_max,
+                        procs: 0,
                     },
                 ));
             }
@@ -2439,6 +2691,120 @@ fn emit_report(report: FinishedReport) {
     }
 }
 
+pub(crate) fn emit_notice_short(msg: &str) {
+    let Some(api) = api_ref() else { return };
+    if let Ok(c) = CString::new(msg) {
+        let _ = (api.show_notice)(c.as_ptr(), 2200);
+    }
+}
+
+fn write_clipboard_text(text: &str) -> bool {
+    let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let byte_len = utf16.len() * std::mem::size_of::<u16>();
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return false;
+        }
+        let _ = EmptyClipboard();
+        let ok = match GlobalAlloc(GMEM_MOVEABLE, byte_len) {
+            Ok(hmem) => {
+                let dst = GlobalLock(hmem);
+                if !dst.is_null() {
+                    std::ptr::copy_nonoverlapping(utf16.as_ptr(), dst as *mut u16, utf16.len());
+                    let _ = GlobalUnlock(hmem);
+                    SetClipboardData(CF_UNICODETEXT, Some(HANDLE(hmem.0))).is_ok()
+                } else {
+                    false
+                }
+            }
+            Err(_) => false,
+        };
+        let _ = CloseClipboard();
+        ok
+    }
+}
+
+pub(crate) fn copy_latest_report_to_clipboard() {
+    let text = meter().lock().ok().map(|m| {
+        if let Some(last) = m.last_finished.as_ref() {
+            if m.run_history.len() > 1 {
+                let mut lines = Vec::with_capacity(m.run_history.len() + 2);
+                lines.push(last.report_text.clone());
+                lines.push(format!(
+                    "—— 本局共 {} 场 ｜ 本人累计 {} ｜ 总闪避 {} ——",
+                    m.run_history.len(),
+                    format_thousands(m.run_total_damage),
+                    m.run_dodges
+                ));
+                for h in m.run_history.iter().rev().take(8).rev() {
+                    let st = if h.cleared { "胜" } else { "败" };
+                    let mvp = h
+                        .mvp_name
+                        .as_deref()
+                        .map(|n| format!(" MVP:{n}"))
+                        .unwrap_or_default();
+                    lines.push(format!(
+                        "#{} 第{}幕{}({}) 伤{} DPS {} 承{} 闪{} {}{}",
+                        h.fight_index,
+                        h.act,
+                        h.room_label,
+                        st,
+                        format_thousands(h.player_damage.max(h.total_damage)),
+                        format_thousands(h.dps),
+                        format_thousands(h.taken_damage),
+                        h.dodges,
+                        format_duration(h.duration_ms),
+                        mvp
+                    ));
+                }
+                lines.join("\n")
+            } else {
+                last.report_text.clone()
+            }
+        } else if let Some(s) = m.active.as_ref() {
+            let now = m.last_uptime_ms;
+            let dur = now.saturating_sub(s.start_ms.unwrap_or(now));
+            format!(
+                "第{}幕·{}（进行中）｜ 总伤 {} ｜ 秒伤 {} ｜ 闪避 {} ｜ {}",
+                s.act,
+                room_kind_label(s.room_kind),
+                format_thousands(s.total_all_damage()),
+                format_thousands(s.live_dps(now)),
+                s.dodges,
+                format_duration(dur)
+            )
+        } else {
+            format!(
+                "本局累计伤害 {} ｜ 总闪避 {}",
+                format_thousands(m.run_total_damage),
+                m.run_dodges
+            )
+        }
+    });
+    if let Some(txt) = text {
+        if write_clipboard_text(&txt) {
+            emit_notice_short("战报已复制到剪贴板 (Ctrl+Shift+C)");
+        } else {
+            emit_notice_short("剪贴板复制失败，请稍后重试");
+        }
+    }
+}
+
+extern "C" fn hook_on_player_dodge(ctx: *const TowerTickContext) {
+    let Some(ctx) = (unsafe { ctx.as_ref() }) else {
+        return;
+    };
+    let hud = catch_unwind(AssertUnwindSafe(|| {
+        let Ok(mut m) = meter().lock() else {
+            return HudSnapshot::default();
+        };
+        m.on_player_dodge(ctx.uptime_ms);
+        m.build_hud_snapshot(ctx.uptime_ms)
+    }))
+    .unwrap_or_default();
+    overlay::update(hud);
+}
+
 extern "C" fn hook_on_run_start(ctx: *const TowerRunContext) {
     if ctx.is_null() {
         return;
@@ -2613,7 +2979,7 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
 
     let desc = TowerModDesc {
         id: c"community.combat_damage".as_ptr(),
-        version: c"1.6.0".as_ptr(),
+        version: c"1.7.0".as_ptr(),
         name: c"弱点侦测 & 伤害统计".as_ptr(),
         author: c"蓝波大人".as_ptr(),
         scope: SCOPE_CLIENT_ONLY,
@@ -2632,7 +2998,7 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
         on_room_enter: Some(hook_on_room_enter),
         on_room_clear: Some(hook_on_room_clear),
         on_damage_hit: Some(hook_on_damage_hit),
-        on_player_dodge: None,
+        on_player_dodge: Some(hook_on_player_dodge),
     };
     let rc = (api_ref.register_hooks)(handle, &hooks);
     if rc < 0 {
@@ -2643,7 +3009,7 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
 
     (api_ref.log_message)(
         handle,
-        c"loaded v1.6.0 (v146/v145 compatible + row taken/deaths + DIB cache + reconnect dedup + seed run-total persist)"
+        c"loaded v1.7.0 (brush cache + sparkline + hotkeys/toml + dodge/status-proc/TTK + weak-shift + clipboard history)"
             .as_ptr(),
     );
     TOWER_OK

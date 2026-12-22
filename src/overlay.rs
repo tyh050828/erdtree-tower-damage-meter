@@ -2,9 +2,9 @@
 //! 采用与黄金树爬塔原生 HUD（run_clock.rs）一致的黑曜石与古铜金视觉风格，
 //! 对齐在右上角「本局用时 / 本场用时」计时卡正下方。
 
+use std::collections::HashMap;
 use std::mem::size_of;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::ptr::write_bytes;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
@@ -40,6 +40,9 @@ use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUn
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_CONTROL, VK_F8, VK_F9, VK_F10, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, GWL_EXSTYLE, GetClassNameW,
@@ -81,6 +84,7 @@ pub(crate) struct StatusGaugeHud {
     pub kind: u8, // 0=出血, 1=冻伤, 2=腐败, 3=中毒, 4=催眠, 5=发狂, 6=咒死
     pub buildup: i32,
     pub max: i32,
+    pub procs: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,6 +93,7 @@ pub(crate) struct TargetHudInfo {
     pub is_locked: bool,
     pub hp: i32,
     pub max_hp: i32,
+    pub ttk_secs: Option<u32>,
     pub poise_cur_tenths: u32,
     pub poise_max_tenths: u32,
     pub poise_recover_tenths: u16,
@@ -111,12 +116,18 @@ pub(crate) struct HudSnapshot {
     pub total_enemy_damage: u64,
     pub other_enemy_damage: u64,
     pub dps: u64,
+    pub recent_dps: u64,
+    pub peak_dps: u64,
     pub max_hit: u64,
+    pub new_max_hit_highlight: bool,
     pub hits: u32,
+    pub dodges: u32,
     pub taken_damage: u64,
     pub taken_hits: u32,
     pub run_player_damage: u64,
     pub duration_ms: u64,
+    pub weak_change_note: Option<String>,
+    pub dps_history: Vec<u32>,
     pub party_rows: Vec<PlayerHudRow>,
     pub mvp: Option<MvpHudInfo>,
     pub target: Option<TargetHudInfo>,
@@ -318,11 +329,18 @@ struct CachedFormats {
     gauge_val: IDWriteTextFormat,
 }
 
+fn rgba_key(color: D2D1_COLOR_F) -> u32 {
+    let r = (color.r.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let g = (color.g.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let b = (color.b.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let a = (color.a.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (r << 24) | (g << 16) | (b << 8) | a
+}
+
 struct CachedSurface {
     mem_dc: HDC,
     hbitmap: HBITMAP,
     old_obj: HGDIOBJ,
-    bits: *mut std::ffi::c_void,
     w: i32,
     h: i32,
 }
@@ -337,12 +355,20 @@ impl Drop for CachedSurface {
     }
 }
 
+struct CachedGradients {
+    height_key: i32,
+    bg: windows::Win32::Graphics::Direct2D::ID2D1LinearGradientBrush,
+    wash: windows::Win32::Graphics::Direct2D::ID2D1LinearGradientBrush,
+}
+
 struct Renderer {
     d2d: ID2D1Factory,
     dwrite: IDWriteFactory,
     dc_rt: ID2D1DCRenderTarget,
     formats: Option<CachedFormats>,
     surface: Option<CachedSurface>,
+    solid_brushes: HashMap<u32, ID2D1SolidColorBrush>,
+    gradients: Option<CachedGradients>,
 }
 
 impl Renderer {
@@ -367,6 +393,8 @@ impl Renderer {
             dc_rt,
             formats: None,
             surface: None,
+            solid_brushes: HashMap::with_capacity(32),
+            gradients: None,
         })
     }
 
@@ -407,16 +435,74 @@ impl Renderer {
                 mem_dc,
                 hbitmap,
                 old_obj,
-                bits,
                 w,
                 h,
             });
         }
-        let surf = self.surface.as_ref().unwrap();
-        if !surf.bits.is_null() {
-            unsafe { write_bytes(surf.bits, 0, (w * h * 4) as usize) };
+        Ok(self.surface.as_ref().unwrap().mem_dc)
+    }
+
+    fn get_gradients(&mut self, ch: f32) -> windows::core::Result<(windows::Win32::Graphics::Direct2D::ID2D1LinearGradientBrush, windows::Win32::Graphics::Direct2D::ID2D1LinearGradientBrush)> {
+        let h_key = ch.round() as i32;
+        if let Some(cached) = &self.gradients
+            && cached.height_key == h_key
+        {
+            return Ok((cached.bg.clone(), cached.wash.clone()));
         }
-        Ok(surf.mem_dc)
+        let bg_stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: rgba(16, 13, 10, 0.88),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: rgba(8, 7, 6, 0.94),
+            },
+        ];
+        let bg_col = unsafe {
+            self.dc_rt
+                .CreateGradientStopCollection(&bg_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?
+        };
+        let bg = unsafe {
+            self.dc_rt.CreateLinearGradientBrush(
+                &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: pt(0.0, 0.0),
+                    endPoint: pt(0.0, ch),
+                },
+                None,
+                &bg_col,
+            )?
+        };
+        let wash_stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: rgba(218, 178, 96, 0.12),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: rgba(218, 178, 96, 0.0),
+            },
+        ];
+        let wash_col = unsafe {
+            self.dc_rt
+                .CreateGradientStopCollection(&wash_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?
+        };
+        let wash = unsafe {
+            self.dc_rt.CreateLinearGradientBrush(
+                &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: pt(0.0, 0.0),
+                    endPoint: pt(0.0, ch * 0.36),
+                },
+                None,
+                &wash_col,
+            )?
+        };
+        self.gradients = Some(CachedGradients {
+            height_key: h_key,
+            bg: bg.clone(),
+            wash: wash.clone(),
+        });
+        Ok((bg, wash))
     }
 
     fn get_formats(&mut self, s: f32) -> windows::core::Result<CachedFormats> {
@@ -490,8 +576,17 @@ impl Renderer {
         Ok((layout, metrics.widthIncludingTrailingWhitespace, metrics.height))
     }
 
-    fn brush(&self, color: D2D1_COLOR_F) -> windows::core::Result<ID2D1SolidColorBrush> {
-        unsafe { self.dc_rt.CreateSolidColorBrush(&color, None) }
+    fn brush(&mut self, color: D2D1_COLOR_F) -> windows::core::Result<ID2D1SolidColorBrush> {
+        let key = rgba_key(color);
+        if let Some(b) = self.solid_brushes.get(&key) {
+            return Ok(b.clone());
+        }
+        if self.solid_brushes.len() > 128 {
+            self.solid_brushes.clear();
+        }
+        let created = unsafe { self.dc_rt.CreateSolidColorBrush(&color, None)? };
+        self.solid_brushes.insert(key, created.clone());
+        Ok(created)
     }
 
     fn draw_text(
@@ -541,7 +636,98 @@ impl Renderer {
         Ok(())
     }
 
-    fn render_card(&mut self, overlay_hwnd: HWND, snap: &HudSnapshot, dst_x: i32, dst_y: i32, width: i32, s: f32) -> windows::core::Result<()> {
+    fn draw_sparkline(
+        &mut self,
+        points: &[u32],
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        s: f32,
+    ) -> windows::core::Result<()> {
+        if points.len() < 2 || w < 10.0 || h < 6.0 {
+            return Ok(());
+        }
+        let max_v = points.iter().copied().max().unwrap_or(0).max(1) as f32;
+        let bg = self.brush(rgba(22, 18, 14, 0.55))?;
+        let grid = self.brush(rgba(186, 152, 88, 0.14))?;
+        let line_brush = self.brush(rgba(232, 194, 112, 0.90))?;
+        let dot_brush = self.brush(rgba(250, 228, 162, 0.98))?;
+        unsafe {
+            self.dc_rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: x,
+                        top: y,
+                        right: x + w,
+                        bottom: y + h,
+                    },
+                    radiusX: 2.0 * s,
+                    radiusY: 2.0 * s,
+                },
+                &bg,
+            );
+            let mid_y = y + h * 0.5;
+            self.dc_rt.DrawLine(pt(x + 2.0 * s, mid_y), pt(x + w - 2.0 * s, mid_y), &grid, 0.7 * s, None);
+        }
+
+        let inner_l = x + 3.0 * s;
+        let inner_w = (w - 6.0 * s).max(1.0);
+        let inner_b = y + h - 3.0 * s;
+        let inner_h = (h - 6.0 * s).max(1.0);
+        let step = inner_w / ((points.len() - 1) as f32);
+
+        let geom = unsafe { self.d2d.CreatePathGeometry()? };
+        let sink = unsafe { geom.Open()? };
+        let fill_geom = unsafe { self.d2d.CreatePathGeometry()? };
+        let fill_sink = unsafe { fill_geom.Open()? };
+
+        let first_y = inner_b - (points[0] as f32 / max_v).clamp(0.0, 1.0) * inner_h;
+        let mut last_pt = pt(inner_l, first_y);
+        unsafe {
+            sink.BeginFigure(pt(inner_l, first_y), windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_BEGIN_HOLLOW);
+            fill_sink.BeginFigure(pt(inner_l, inner_b), D2D1_FIGURE_BEGIN_FILLED);
+            fill_sink.AddLine(pt(inner_l, first_y));
+            for (i, &val) in points.iter().enumerate().skip(1) {
+                let px = inner_l + i as f32 * step;
+                let py = inner_b - (val as f32 / max_v).clamp(0.0, 1.0) * inner_h;
+                let cur = pt(px, py);
+                sink.AddLine(cur);
+                fill_sink.AddLine(cur);
+                last_pt = cur;
+            }
+            fill_sink.AddLine(pt(last_pt.X, inner_b));
+            sink.EndFigure(windows::Win32::Graphics::Direct2D::Common::D2D1_FIGURE_END_OPEN);
+            fill_sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close()?;
+            fill_sink.Close()?;
+        }
+        let area_brush = self.brush(rgba(222, 182, 96, 0.16))?;
+        unsafe {
+            self.dc_rt.FillGeometry(&fill_geom, &area_brush, None);
+            self.dc_rt.DrawGeometry(&geom, &line_brush, 1.25 * s, None);
+            self.dc_rt.FillEllipse(
+                &windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+                    point: last_pt,
+                    radiusX: 2.0 * s,
+                    radiusY: 2.0 * s,
+                },
+                &dot_brush,
+            );
+        }
+        Ok(())
+    }
+
+    fn render_card(
+        &mut self,
+        overlay_hwnd: HWND,
+        snap: &HudSnapshot,
+        cfg: &crate::config::OverlayConfig,
+        dst_x: i32,
+        dst_y: i32,
+        width: i32,
+        s: f32,
+    ) -> windows::core::Result<()> {
         let pad_x = 14.0 * s;
         let pad_y = 11.0 * s;
         let inner_w = (width as f32) - pad_x * 2.0;
@@ -568,11 +754,18 @@ impl Renderer {
         let mut mvp_sub_y = 0.0;
         let show_mvp = coop_mode && !snap.in_combat && snap.mvp.is_some();
 
+        let has_sparkline = !cfg.compact && cfg.show_sparkline && snap.dps_history.len() >= 2;
+        let mut sparkline_y = 0.0;
+        let sparkline_h = 22.0 * s;
+
+        let has_weak_note = !cfg.compact && snap.weak_change_note.is_some();
+        let mut weak_note_y = 0.0;
+
         if coop_mode {
             if let Some(mvp) = snap.mvp.as_ref().filter(|_| !snap.in_combat) {
                 mvp_box_y = cursor_y;
                 cursor_y += 22.0 * s + 4.0 * s;
-                if mvp.sub_award.is_some() {
+                if mvp.sub_award.is_some() && !cfg.compact {
                     mvp_sub_y = cursor_y;
                     cursor_y += 15.0 * s + 3.0 * s;
                 }
@@ -581,7 +774,17 @@ impl Renderer {
             cursor_y += 20.0 * s;
             party_rows_y = cursor_y;
             for row in snap.party_rows.iter().take(visible_party_rows) {
-                cursor_y += if row.color_idx == 255 { 24.0 * s } else { 37.5 * s };
+                cursor_y += if row.color_idx == 255 {
+                    24.0 * s
+                } else if cfg.compact {
+                    31.0 * s
+                } else {
+                    37.5 * s
+                };
+            }
+            if has_sparkline {
+                sparkline_y = cursor_y + 2.0 * s;
+                cursor_y += sparkline_h + 5.0 * s;
             }
         } else {
             label_y = cursor_y;
@@ -591,20 +794,31 @@ impl Renderer {
             sub_y = cursor_y;
             cursor_y += 17.0 * s;
 
-            has_share = snap.other_enemy_damage > 0;
+            if has_sparkline {
+                sparkline_y = cursor_y + 1.0 * s;
+                cursor_y += sparkline_h + 5.0 * s;
+            }
+
+            has_share = !cfg.compact && snap.other_enemy_damage > 0;
             share_y = cursor_y;
             if has_share {
                 cursor_y += 17.0 * s;
             }
         }
 
-        let has_meta = snap.taken_damage > 0
-            || (coop_mode && snap.run_player_damage > 0)
-            || (!coop_mode
-                && snap.run_player_damage > 0
-                && snap.run_player_damage > snap.player_damage);
+        let has_meta = !cfg.compact
+            && (snap.taken_damage > 0
+                || snap.dodges > 0
+                || (coop_mode && snap.run_player_damage > 0)
+                || (!coop_mode
+                    && snap.run_player_damage > 0
+                    && snap.run_player_damage > snap.player_damage));
         let meta_y = cursor_y;
         if has_meta {
+            cursor_y += 16.0 * s;
+        }
+        if has_weak_note {
+            weak_note_y = cursor_y;
             cursor_y += 16.0 * s;
         }
 
@@ -667,7 +881,12 @@ impl Renderer {
         let mut resist_row_h = 0.0;
         let mut status_items: Vec<(String, (u8, u8, u8), bool)> = Vec::new();
 
-        if let Some(t) = &snap.target {
+        let effective_target = if cfg.show_target {
+            snap.target.as_ref()
+        } else {
+            None
+        };
+        if let Some(t) = effective_target {
             cursor_y += 6.0 * s;
             divider_y = cursor_y;
             cursor_y += 8.0 * s;
@@ -701,36 +920,38 @@ impl Renderer {
                 cursor_y += weak_row_h + 6.0 * s;
             }
 
-            let res_inputs: Vec<(String, (u8, u8, u8))> = t
-                .resist_tags
-                .iter()
-                .map(|lbl| (lbl.clone(), (158, 150, 138)))
-                .collect();
-            let (rp, rh) = layout_pills(&res_inputs)?;
-            resist_pills = rp;
-            resist_row_h = rh;
-            if resist_row_h > 0.0 {
-                resist_row_y = cursor_y;
-                cursor_y += resist_row_h + 6.0 * s;
+            if !cfg.compact {
+                let res_inputs: Vec<(String, (u8, u8, u8))> = t
+                    .resist_tags
+                    .iter()
+                    .map(|lbl| (lbl.clone(), (158, 150, 138)))
+                    .collect();
+                let (rp, rh) = layout_pills(&res_inputs)?;
+                resist_pills = rp;
+                resist_row_h = rh;
+                if resist_row_h > 0.0 {
+                    resist_row_y = cursor_y;
+                    cursor_y += resist_row_h + 6.0 * s;
+                }
+
+                if !t.status_vuln.is_empty() || !t.status_immune.is_empty() {
+                    status_row_y = cursor_y;
+                    for (lbl, idx) in &t.status_vuln {
+                        status_items.push((lbl.clone(), status_color(*idx), true));
+                    }
+                    if !t.status_immune.is_empty() {
+                        let imm = if t.status_immune.len() >= 5 {
+                            "全异常免疫".to_string()
+                        } else {
+                            format!("免:{}", t.status_immune.join("·"))
+                        };
+                        status_items.push((imm, (140, 132, 122), false));
+                    }
+                    cursor_y += 18.0 * s;
+                }
             }
 
-            if !t.status_vuln.is_empty() || !t.status_immune.is_empty() {
-                status_row_y = cursor_y;
-                for (lbl, idx) in &t.status_vuln {
-                    status_items.push((lbl.clone(), status_color(*idx), true));
-                }
-                if !t.status_immune.is_empty() {
-                    let imm = if t.status_immune.len() >= 5 {
-                        "全异常免疫".to_string()
-                    } else {
-                        format!("免:{}", t.status_immune.join("·"))
-                    };
-                    status_items.push((imm, (140, 132, 122), false));
-                }
-                cursor_y += 18.0 * s;
-            }
-
-            if !t.status_gauges.is_empty() {
+            if !t.status_gauges.is_empty() && (!cfg.compact || t.status_gauges.iter().any(|g| g.buildup > 0 || g.procs > 0)) {
                 if !status_items.is_empty() {
                     cursor_y += 4.0 * s;
                 }
@@ -786,31 +1007,8 @@ impl Renderer {
             let shadow_fill = self.brush(rgba(0, 0, 0, 0.50))?;
             unsafe { self.dc_rt.FillRoundedRectangle(&shadow_rect, &shadow_fill) };
 
-            // Obsidian panel background gradient
-            let bg_stops = [
-                D2D1_GRADIENT_STOP {
-                    position: 0.0,
-                    color: rgba(16, 13, 10, 0.88),
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 1.0,
-                    color: rgba(8, 7, 6, 0.94),
-                },
-            ];
-            let bg_col = unsafe {
-                self.dc_rt
-                    .CreateGradientStopCollection(&bg_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?
-            };
-            let bg_brush = unsafe {
-                self.dc_rt.CreateLinearGradientBrush(
-                    &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: pt(0.0, 0.0),
-                        endPoint: pt(0.0, ch),
-                    },
-                    None,
-                    &bg_col,
-                )?
-            };
+            // Cached obsidian panel background & top gold wash gradients
+            let (bg_brush, wash_brush) = self.get_gradients(ch)?;
             let panel_rect = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
                     left: 0.5,
@@ -823,31 +1021,6 @@ impl Renderer {
             };
             unsafe { self.dc_rt.FillRoundedRectangle(&panel_rect, &bg_brush) };
 
-            // Top subtle gold wash
-            let wash_stops = [
-                D2D1_GRADIENT_STOP {
-                    position: 0.0,
-                    color: rgba(218, 178, 96, 0.11),
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 1.0,
-                    color: rgba(218, 178, 96, 0.0),
-                },
-            ];
-            let wash_col = unsafe {
-                self.dc_rt
-                    .CreateGradientStopCollection(&wash_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?
-            };
-            let wash_brush = unsafe {
-                self.dc_rt.CreateLinearGradientBrush(
-                    &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                        startPoint: pt(0.0, 0.0),
-                        endPoint: pt(0.0, ch * 0.36),
-                    },
-                    None,
-                    &wash_col,
-                )?
-            };
             let wash_rect = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
                     left: 0.5,
@@ -930,7 +1103,9 @@ impl Renderer {
                         self.layout(&left_txt, &fmts.gauge_lbl, left_max_w, 16.0 * s)?;
                     self.draw_text(&l_left, pad_x + inner_pad, mvp_box_y + 3.5 * s, &b_gold, &text_shadow, s);
 
-                    if let Some(sub) = &mvp.sub_award {
+                    if let Some(sub) = &mvp.sub_award
+                        && !cfg.compact
+                    {
                         let (l_sub, _, _) = self.layout(sub, &fmts.gauge_lbl, inner_w, 15.0 * s)?;
                         self.draw_text(&l_sub, pad_x + 2.0 * s, mvp_sub_y, &b_subtle, &text_shadow, s);
                     }
@@ -1050,8 +1225,8 @@ impl Renderer {
                             }
                         }
 
-                        let by = ry + 30.5 * s;
-                        ry += 37.5 * s;
+                        let by = ry + if cfg.compact { 25.5 * s } else { 30.5 * s };
+                        ry += if cfg.compact { 31.0 * s } else { 37.5 * s };
                         by
                     };
 
@@ -1078,14 +1253,22 @@ impl Renderer {
                         }
                     }
                 }
+                if has_sparkline {
+                    self.draw_sparkline(&snap.dps_history, pad_x, sparkline_y, inner_w, sparkline_h, s)?;
+                }
             } else {
-                // Row 2: Total Damage + Live DPS
+                // Row 2: Total Damage + Live DPS (with recent 5s DPS indicator when available)
                 let half_w = (inner_w - col_gap) * 0.5;
                 let (l_dmg_lbl, _, _) = self.layout("总伤害", &fmts.label, half_w, 16.0 * s)?;
                 self.draw_text(&l_dmg_lbl, pad_x, label_y, &b_muted, &text_shadow, s);
 
-                let (l_dps_lbl, _, _) = self.layout("秒伤 DPS", &fmts.label_right, half_w, 16.0 * s)?;
-                self.draw_text(&l_dps_lbl, cw - pad_x - half_w, label_y, &b_muted, &text_shadow, s);
+                let dps_lbl = if !cfg.compact && snap.recent_dps > 0 && snap.in_combat {
+                    format!("秒伤 · 近5s {}", format_compact(snap.recent_dps))
+                } else {
+                    "秒伤 DPS".to_string()
+                };
+                let (l_dps_lbl, _, _) = self.layout(&dps_lbl, &fmts.label_right, half_w + 30.0 * s, 16.0 * s)?;
+                self.draw_text(&l_dps_lbl, cw - pad_x - half_w - 30.0 * s, label_y, &b_muted, &text_shadow, s);
 
                 let dmg_str = format_thousands(snap.player_damage);
                 let (l_dmg_val, _, _) = self.layout(&dmg_str, &fmts.val_dmg, half_w + 16.0 * s, 26.0 * s)?;
@@ -1095,13 +1278,24 @@ impl Renderer {
                 let (l_dps_val, _, _) = self.layout(&dps_str, &fmts.val_dps, half_w + 16.0 * s, 26.0 * s)?;
                 self.draw_text(&l_dps_val, cw - pad_x - half_w - 16.0 * s, val_y, &b_gold, &text_shadow, s);
 
-                // Row 3: Max single hit + hits
-                let max_str = format!("最高单次 {}", format_thousands(snap.max_hit));
+                // Row 3: Max single hit (gold flash when newly broken) + hits
+                let max_str = if snap.new_max_hit_highlight {
+                    format!("★ 新纪录 {}", format_thousands(snap.max_hit))
+                } else if !cfg.compact && snap.peak_dps > snap.dps && snap.peak_dps > 0 {
+                    format!("最高 {} · 峰值 {}/s", format_compact(snap.max_hit), format_compact(snap.peak_dps))
+                } else {
+                    format!("最高单次 {}", format_thousands(snap.max_hit))
+                };
+                let max_brush = if snap.new_max_hit_highlight { &b_gold } else { &b_subtle };
                 let hits_str = format!("{}击", snap.hits);
-                let (l_max, _, _) = self.layout(&max_str, &fmts.label, inner_w * 0.7, 16.0 * s)?;
-                self.draw_text(&l_max, pad_x, sub_y, &b_subtle, &text_shadow, s);
-                let (l_hits, _, _) = self.layout(&hits_str, &fmts.label_right, inner_w * 0.35, 16.0 * s)?;
-                self.draw_text(&l_hits, cw - pad_x - inner_w * 0.35, sub_y, &b_subtle, &text_shadow, s);
+                let (l_max, _, _) = self.layout(&max_str, &fmts.label, inner_w * 0.78, 16.0 * s)?;
+                self.draw_text(&l_max, pad_x, sub_y, max_brush, &text_shadow, s);
+                let (l_hits, _, _) = self.layout(&hits_str, &fmts.label_right, inner_w * 0.25, 16.0 * s)?;
+                self.draw_text(&l_hits, cw - pad_x - inner_w * 0.25, sub_y, &b_subtle, &text_shadow, s);
+
+                if has_sparkline {
+                    self.draw_sparkline(&snap.dps_history, pad_x, sparkline_y, inner_w, sparkline_h, s)?;
+                }
 
                 if has_share {
                     let share = if snap.total_enemy_damage > 0 {
@@ -1122,19 +1316,35 @@ impl Renderer {
                 if snap.run_player_damage > 0 {
                     let run_lbl = if coop_mode { "本人累计" } else { "本局累计" };
                     let run_str = format!("{run_lbl} {}", format_thousands(snap.run_player_damage));
-                    let (l_run, _, _) = self.layout(&run_str, &fmts.label, inner_w * 0.62, 16.0 * s)?;
+                    let (l_run, _, _) = self.layout(&run_str, &fmts.label, inner_w * 0.56, 16.0 * s)?;
                     self.draw_text(&l_run, pad_x, meta_y, &b_muted, &text_shadow, s);
                 }
-                if snap.taken_damage > 0 {
-                    let taken_brush = self.brush(rgba(218, 128, 118, 0.90))?;
-                    let taken_str = format!("承伤 {}", format_thousands(snap.taken_damage));
-                    let (l_taken, _, _) = self.layout(&taken_str, &fmts.label_right, inner_w * 0.45, 16.0 * s)?;
-                    self.draw_text(&l_taken, cw - pad_x - inner_w * 0.45, meta_y, &taken_brush, &text_shadow, s);
+                let right_meta = match (snap.taken_damage > 0, snap.dodges > 0) {
+                    (true, true) => format!("闪{} · 承{}", snap.dodges, format_compact(snap.taken_damage)),
+                    (true, false) => format!("承伤 {}", format_thousands(snap.taken_damage)),
+                    (false, true) => format!("闪避 {}", snap.dodges),
+                    (false, false) => String::new(),
+                };
+                if !right_meta.is_empty() {
+                    let brush_col = if snap.taken_damage > 0 {
+                        rgba(218, 128, 118, 0.90)
+                    } else {
+                        rgba(148, 212, 168, 0.92)
+                    };
+                    let right_brush = self.brush(brush_col)?;
+                    let (l_right, _, _) = self.layout(&right_meta, &fmts.label_right, inner_w * 0.50, 16.0 * s)?;
+                    self.draw_text(&l_right, cw - pad_x - inner_w * 0.50, meta_y, &right_brush, &text_shadow, s);
                 }
             }
 
+            if has_weak_note && let Some(note) = &snap.weak_change_note {
+                let note_brush = self.brush(rgba(242, 198, 112, 0.95))?;
+                let (l_note, _, _) = self.layout(note, &fmts.gauge_lbl, inner_w, 15.0 * s)?;
+                self.draw_text(&l_note, pad_x, weak_note_y, &note_brush, &text_shadow, s);
+            }
+
             // Target Weakness Section
-            if let Some(t) = &snap.target {
+            if let Some(t) = effective_target {
                 let div_brush = self.brush(rgba(186, 152, 88, 0.28))?;
                 unsafe {
                     self.dc_rt.DrawLine(
@@ -1149,13 +1359,27 @@ impl Renderer {
                 let t_cy = t_header_y + 10.0 * s;
                 self.draw_diamond(pad_x + 4.0 * s, t_cy, 3.0 * s, &b_gold, t.is_locked, 1.1 * s)?;
 
-                let hp_str = if t.max_hp > 0 {
-                    format!("{} / {}", format_thousands(t.hp.max(0) as u64), format_thousands(t.max_hp as u64))
-                } else {
-                    format!("HP {}", format_thousands(t.hp.max(0) as u64))
+                let hp_str = match (t.max_hp > 0, t.ttk_secs.filter(|_| !cfg.compact)) {
+                    (true, Some(ttk)) => format!(
+                        "{}/{} · ≈{}s",
+                        format_compact(t.hp.max(0) as u64),
+                        format_compact(t.max_hp as u64),
+                        ttk
+                    ),
+                    (true, None) => format!(
+                        "{} / {}",
+                        format_thousands(t.hp.max(0) as u64),
+                        format_thousands(t.max_hp as u64)
+                    ),
+                    (false, _) => format!("HP {}", format_thousands(t.hp.max(0) as u64)),
                 };
-                let (l_hp, hp_w, _) = self.layout(&hp_str, &fmts.hp, 128.0 * s, 20.0 * s)?;
-                self.draw_text(&l_hp, cw - pad_x - 128.0 * s, t_header_y, &b_muted, &text_shadow, s);
+                let hp_box_w = if t.ttk_secs.is_some() && !cfg.compact {
+                    152.0 * s
+                } else {
+                    128.0 * s
+                };
+                let (l_hp, hp_w, _) = self.layout(&hp_str, &fmts.hp, hp_box_w, 20.0 * s)?;
+                self.draw_text(&l_hp, cw - pad_x - hp_box_w, t_header_y, &b_muted, &text_shadow, s);
 
                 let name_max_w = (inner_w - 14.0 * s - hp_w - 8.0 * s).max(50.0);
                 let (l_name, _, _) = self.layout(&t.name, &fmts.target_name, name_max_w, 20.0 * s)?;
@@ -1238,11 +1462,15 @@ impl Renderer {
                     self.draw_text(&l_pval, pad_x + 50.0 * s, poise_row_y, &val_brush, &text_shadow, s);
 
                     let p_fill = if is_broken {
-                        self.brush(rgba(242, 138, 66, 0.95))?
+                        self.brush(rgba(255, 162, 68, 0.98))?
                     } else {
                         self.brush(rgba(224, 184, 96, 0.94))?
                     };
-                    let p_border = self.brush(rgba(186, 152, 88, 0.38))?;
+                    let p_border = if is_broken {
+                        self.brush(rgba(255, 198, 108, 0.85))?
+                    } else {
+                        self.brush(rgba(186, 152, 88, 0.38))?
+                    };
                     unsafe {
                         self.dc_rt.FillRectangle(
                             &D2D_RECT_F {
@@ -1358,8 +1586,8 @@ impl Renderer {
                     }
                 }
 
-                // Live Status Buildup Gauges (2-column grid)
-                if !t.status_gauges.is_empty() {
+                // Live Status Buildup Gauges (2-column grid, near-proc highlight + proc counter badge)
+                if gauge_grid_y > 0.0 && !t.status_gauges.is_empty() {
                     let g_track = self.brush(rgba(26, 22, 19, 0.92))?;
                     for (idx, g) in t.status_gauges.iter().enumerate() {
                         let col = idx % 2;
@@ -1368,23 +1596,31 @@ impl Renderer {
                         let cy = gauge_grid_y + row as f32 * (gauge_row_h + gauge_row_gap);
                         let rgb = status_color(g.kind);
                         let active = g.buildup > 0;
+                        let frac = (g.buildup as f32 / g.max.max(1) as f32).clamp(0.0, 1.0);
+                        let near_proc = frac >= 0.80;
 
-                        let lbl_alpha = if active { 0.98 } else { 0.78 };
+                        let lbl_alpha = if active || g.procs > 0 { 0.98 } else { 0.78 };
                         let lbl_brush = self.brush(rgba(rgb.0, rgb.1, rgb.2, lbl_alpha))?;
-                        let val_brush = if active { &b_parchment } else { &b_muted };
+                        let val_brush = if near_proc { &b_gold } else if active { &b_parchment } else { &b_muted };
 
-                        let (l_glbl, _, _) = self.layout(&g.label, &fmts.gauge_lbl, 52.0 * s, 15.0 * s)?;
+                        let g_label_txt = if g.procs > 0 {
+                            format!("{}×{}", g.label, g.procs)
+                        } else {
+                            g.label.clone()
+                        };
+                        let (l_glbl, _, _) = self.layout(&g_label_txt, &fmts.gauge_lbl, 64.0 * s, 15.0 * s)?;
                         self.draw_text(&l_glbl, cx, cy, &lbl_brush, &text_shadow, s);
 
                         let val_txt = format!("{}/{}", g.buildup, g.max);
-                        let (l_gval, _, _) = self.layout(&val_txt, &fmts.gauge_val, gauge_cell_w - 42.0 * s, 15.0 * s)?;
-                        self.draw_text(&l_gval, cx + 42.0 * s, cy, val_brush, &text_shadow, s);
+                        let (l_gval, _, _) = self.layout(&val_txt, &fmts.gauge_val, gauge_cell_w - 50.0 * s, 15.0 * s)?;
+                        self.draw_text(&l_gval, cx + 50.0 * s, cy, val_brush, &text_shadow, s);
 
                         let bar_top = cy + 15.5 * s;
                         let bar_bot = bar_top + 3.5 * s;
-                        let frac = (g.buildup as f32 / g.max.max(1) as f32).clamp(0.0, 1.0);
-                        let g_fill = self.brush(rgba(rgb.0, rgb.1, rgb.2, 0.95))?;
-                        let g_border = if active {
+                        let g_fill = self.brush(rgba(rgb.0, rgb.1, rgb.2, if near_proc { 1.0 } else { 0.95 }))?;
+                        let g_border = if near_proc {
+                            self.brush(rgba(255, 224, 152, 0.88))?
+                        } else if active {
                             self.brush(rgba(rgb.0, rgb.1, rgb.2, 0.48))?
                         } else {
                             self.brush(rgba(148, 136, 114, 0.25))?
@@ -1433,10 +1669,11 @@ impl Renderer {
             let dst_pt = POINT { x: dst_x, y: dst_y };
             let src_pt = POINT { x: 0, y: 0 };
             let win_size = SIZE { cx: bmp_w, cy: bmp_h };
+            let alpha_u8 = (cfg.opacity.clamp(0.35, 1.0) * 255.0).round() as u8;
             let blend = BLENDFUNCTION {
                 BlendOp: AC_SRC_OVER as u8,
                 BlendFlags: 0,
-                SourceConstantAlpha: 255,
+                SourceConstantAlpha: alpha_u8,
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
             unsafe {
@@ -1456,6 +1693,10 @@ impl Renderer {
 
         draw_res
     }
+}
+
+fn is_key_down(vk: i32) -> bool {
+    (unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000) != 0
 }
 
 fn run_loop() {
@@ -1512,8 +1753,12 @@ fn run_loop() {
     let mut logged_first_frame = false;
     let mut logged_render_err = false;
     let mut last_snap: Option<HudSnapshot> = None;
-    let mut last_geom: Option<(i32, i32, i32)> = None;
+    let mut last_geom: Option<(i32, i32, i32, bool, bool, bool, u8, i32)> = None;
     let mut shown = false;
+    let mut prev_f8 = false;
+    let mut prev_f9 = false;
+    let mut prev_f10 = false;
+    let mut prev_copy = false;
 
     loop {
         let mut msg = MSG::default();
@@ -1547,7 +1792,57 @@ fn run_loop() {
         }
         let is_fg = fg == game_hwnd || fg_pid == std::process::id();
 
+        let mut cfg = crate::config::get();
+        if is_fg {
+            let f8 = is_key_down(VK_F8.0 as i32);
+            if f8 && !prev_f8 {
+                cfg = crate::config::mutate(|c| c.visible = !c.visible);
+                crate::emit_notice_short(if cfg.visible {
+                    "伤害统计浮窗：已显示 (F8)"
+                } else {
+                    "伤害统计浮窗：已隐藏 (F8)"
+                });
+            }
+            prev_f8 = f8;
+
+            let f9 = is_key_down(VK_F9.0 as i32);
+            if f9 && !prev_f9 {
+                cfg = crate::config::mutate(|c| c.compact = !c.compact);
+                crate::emit_notice_short(if cfg.compact {
+                    "伤害统计：紧凑模式 (F9)"
+                } else {
+                    "伤害统计：完整模式 (F9)"
+                });
+            }
+            prev_f9 = f9;
+
+            let f10 = is_key_down(VK_F10.0 as i32);
+            if f10 && !prev_f10 {
+                cfg = crate::config::mutate(|c| c.show_target = !c.show_target);
+                crate::emit_notice_short(if cfg.show_target {
+                    "目标弱点面板：已开启 (F10)"
+                } else {
+                    "目标弱点面板：已关闭 (F10)"
+                });
+            }
+            prev_f10 = f10;
+
+            let copy_chord = is_key_down(VK_CONTROL.0 as i32)
+                && is_key_down(VK_SHIFT.0 as i32)
+                && is_key_down(b'C' as i32);
+            if copy_chord && !prev_copy {
+                crate::copy_latest_report_to_clipboard();
+            }
+            prev_copy = copy_chord;
+        } else {
+            prev_f8 = false;
+            prev_f9 = false;
+            prev_f10 = false;
+            prev_copy = false;
+        }
+
         let can_show = !game_hwnd.0.is_null()
+            && cfg.visible
             && snap.visible
             && is_fg
             && !unsafe { IsIconic(game_hwnd) }.as_bool();
@@ -1570,8 +1865,9 @@ fn run_loop() {
 
         let client_w = client_rect.right;
         let client_h = client_rect.bottom;
-        let s = (client_h as f32 / 1080.0).clamp(0.65, 1.8);
-        let card_w = (336.0 * s).round() as i32;
+        let s = ((client_h as f32 / 1080.0) * cfg.scale).clamp(0.60, 2.2);
+        let base_w = if cfg.compact { 268.0 } else { 336.0 };
+        let card_w = (base_w * s).round() as i32;
         let margin_r = (24.0 * s).max(client_w as f32 * 0.016);
         // Placed directly underneath Erdtree Tower's top-right run_clock panel
         let top_y = (22.0 * s).max(client_h as f32 * 0.02) + 108.0 * s;
@@ -1580,12 +1876,23 @@ fn run_loop() {
         unsafe {
             let _ = ClientToScreen(game_hwnd, &mut origin);
         }
-        let dst_x = origin.x + client_w - margin_r.round() as i32 - card_w;
-        let dst_y = origin.y + top_y.round() as i32;
-        let geom = (dst_x, dst_y, card_w);
+        let dst_x = origin.x + client_w - margin_r.round() as i32 - card_w + cfg.offset_x;
+        let dst_y = origin.y + top_y.round() as i32 + cfg.offset_y;
+        let alpha_u8 = (cfg.opacity.clamp(0.35, 1.0) * 255.0).round() as u8;
+        let scale_key = (s * 100.0).round() as i32;
+        let geom = (
+            dst_x,
+            dst_y,
+            card_w,
+            cfg.compact,
+            cfg.show_target,
+            cfg.show_sparkline,
+            alpha_u8,
+            scale_key,
+        );
 
         if !shown || last_snap.as_ref() != Some(&snap) || last_geom != Some(geom) {
-            match renderer.render_card(overlay_hwnd, &snap, dst_x, dst_y, card_w, s) {
+            match renderer.render_card(overlay_hwnd, &snap, &cfg, dst_x, dst_y, card_w, s) {
                 Ok(()) => {
                     if !shown {
                         unsafe {
