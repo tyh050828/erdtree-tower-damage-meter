@@ -1,5 +1,5 @@
 //! 零依赖本地配置持久化（`plugins/combat_damage_meter.toml`）。
-//! 支持热键实时切换与跨重启保留用户偏好（显隐、紧凑模式、目标面板、折线图、偏移、缩放、透明度）。
+//! 支持热键实时切换与跨重启保留用户偏好（显隐、紧凑模式、锁敌异常条、韧性条、偏移、缩放、透明度）。
 
 use std::ffi::OsString;
 use std::fs;
@@ -18,9 +18,11 @@ pub(crate) struct OverlayConfig {
     pub visible: bool,
     pub compact: bool,
     pub show_target: bool,
-    pub show_sparkline: bool,
+    pub show_poise_bar: bool,
     pub offset_x: i32,
     pub offset_y: i32,
+    pub status_offset_x: i32,
+    pub status_offset_y: i32,
     pub scale: f32,
     pub opacity: f32,
 }
@@ -31,9 +33,11 @@ impl Default for OverlayConfig {
             visible: true,
             compact: false,
             show_target: true,
-            show_sparkline: true,
+            show_poise_bar: false,
             offset_x: 0,
             offset_y: 0,
+            status_offset_x: 64,
+            status_offset_y: 0,
             scale: 1.0,
             opacity: 1.0,
         }
@@ -44,6 +48,8 @@ impl OverlayConfig {
     pub(crate) fn sanitize(&mut self) {
         self.offset_x = self.offset_x.clamp(-1600, 1600);
         self.offset_y = self.offset_y.clamp(-1000, 1000);
+        self.status_offset_x = self.status_offset_x.clamp(-600, 600);
+        self.status_offset_y = self.status_offset_y.clamp(-600, 600);
         if !self.scale.is_finite() {
             self.scale = 1.0;
         }
@@ -82,9 +88,9 @@ impl OverlayConfig {
                         cfg.show_target = b;
                     }
                 }
-                "show_sparkline" => {
+                "show_poise_bar" => {
                     if let Ok(b) = val.parse::<bool>() {
-                        cfg.show_sparkline = b;
+                        cfg.show_poise_bar = b;
                     }
                 }
                 "offset_x" => {
@@ -95,6 +101,16 @@ impl OverlayConfig {
                 "offset_y" => {
                     if let Ok(n) = val.parse::<i32>() {
                         cfg.offset_y = n;
+                    }
+                }
+                "status_offset_x" => {
+                    if let Ok(n) = val.parse::<i32>() {
+                        cfg.status_offset_x = n;
+                    }
+                }
+                "status_offset_y" => {
+                    if let Ok(n) = val.parse::<i32>() {
+                        cfg.status_offset_y = n;
                     }
                 }
                 "scale" => {
@@ -116,22 +132,26 @@ impl OverlayConfig {
 
     pub(crate) fn to_toml(&self) -> String {
         format!(
-            "# 弱点侦测 & 伤害统计 插件配置\n\
-             # 热键：F8 显示/隐藏 | F9 紧凑/完整模式 | F10 目标弱点面板 | Ctrl+Shift+C 复制战报\n\
+            "# 弱点侦测 & 伤害统计 插件配置 (v2.0)\n\
+             # 热键：F8 显示/隐藏 | F9 紧凑/完整模式 | F10 锁敌异常条 | Ctrl+Shift+C 复制战报\n\
              visible = {}\n\
              compact = {}\n\
              show_target = {}\n\
-             show_sparkline = {}\n\
+             show_poise_bar = {}\n\
              offset_x = {}\n\
              offset_y = {}\n\
+             status_offset_x = {}\n\
+             status_offset_y = {}\n\
              scale = {:.2}\n\
              opacity = {:.2}\n",
             self.visible,
             self.compact,
             self.show_target,
-            self.show_sparkline,
+            self.show_poise_bar,
             self.offset_x,
             self.offset_y,
+            self.status_offset_x,
+            self.status_offset_y,
             self.scale,
             self.opacity
         )
@@ -213,9 +233,12 @@ mod tests {
             visible = false
             compact = true
             show_target = false
+            show_poise_bar = true
             show_sparkline = true
             offset_x = 9999
             offset_y = -40
+            status_offset_x = -80
+            status_offset_y = 24
             scale = 2.5
             opacity = 0.1
         "#;
@@ -223,9 +246,11 @@ mod tests {
         assert!(!parsed.visible);
         assert!(parsed.compact);
         assert!(!parsed.show_target);
-        assert!(parsed.show_sparkline);
+        assert!(parsed.show_poise_bar);
         assert_eq!(parsed.offset_x, 1600);
         assert_eq!(parsed.offset_y, -40);
+        assert_eq!(parsed.status_offset_x, -80);
+        assert_eq!(parsed.status_offset_y, 24);
         assert!((parsed.scale - 1.5).abs() < 0.001);
         assert!((parsed.opacity - 0.35).abs() < 0.001);
 

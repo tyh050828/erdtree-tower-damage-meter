@@ -2,6 +2,7 @@
 //! 右上角实时 HUD 浮窗（单人/无缝联机分人伤害排行 + 实时秒伤 + 锁定弱点侦测）。
 //! 基于 Erdtree Tower Plugin SDK v1 (`erdtree_tower_api_v1.h`)，`scope = TOWER_SCOPE_CLIENT_ONLY`。
 
+mod assets;
 mod config;
 mod overlay;
 
@@ -13,9 +14,10 @@ use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use eldenring::cs::{
-    CSBulletManager, CSFeManHudState, CSFeManImp, CSSessionManager, ChrIns, ChrInsModuleContainer,
-    FieldInsHandle, FieldInsType, MenuString, NpcParam, PlayerGameData, PlayerIns,
-    PlayerNetworkSession, SessionManagerPlayerEntryBase, SoloParamRepository, WorldChrMan,
+    CSBulletManager, CSCam, CSCamera, CSFeManHudState, CSFeManImp, CSSessionManager, ChrIns,
+    ChrInsModuleContainer, FieldInsHandle, FieldInsType, MenuString, NpcParam, PlayerGameData,
+    PlayerIns, PlayerNetworkSession, SessionManagerPlayerEntryBase, SoloParamRepository,
+    WorldChrMan,
 };
 use eldenring::dltx::DLString;
 use fromsoftware_shared::FromStatic;
@@ -27,7 +29,9 @@ use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::core::{s, w};
 
-use overlay::{HudSnapshot, MvpHudInfo, PlayerHudRow, StatusGaugeHud, TargetHudInfo};
+use overlay::{
+    HudSnapshot, MvpHudInfo, PlayerHudRow, StatusGaugeHud, TargetHudInfo, TargetScreenAnchor,
+};
 
 const API_VERSION: u32 = 1;
 const SCOPE_CLIENT_ONLY: u32 = 0;
@@ -38,16 +42,14 @@ const NOTICE_DURATION_MS: u32 = 5500;
 const COMBAT_POLL_INTERVAL_MS: u64 = 50;
 const IDLE_POLL_INTERVAL_MS: u64 = 100;
 const POST_COMBAT_HUD_MS: u64 = 10_000;
+const STATUS_PROC_FLASH_MS: u64 = 1_200;
 
-const DAMAGE_TYPE_LABELS: [&str; 8] = ["标准", "斩击", "打击", "突刺", "魔力", "火", "雷", "圣"];
-const STATUS_LABELS: [&str; 5] = ["出血", "冻伤", "腐败", "中毒", "催眠"];
 const STATUS_IMMUNITY_SPEFFECTS: [i32; 5] = [90020, 90040, 90010, 90000, 90060];
 const RUN_TOTAL_STATE_KEY: &str = "combat_damage_meter:run_total";
 const RECENT_DPS_WINDOW_MS: u64 = 5_000;
 const DPS_HISTORY_SAMPLE_MS: u64 = 500;
 const DPS_HISTORY_MAX_POINTS: usize = 32;
 const MAX_HIT_HIGHLIGHT_MS: u64 = 1_200;
-const WEAK_CHANGE_NOTE_MS: u64 = 6_000;
 const CF_UNICODETEXT: u32 = 13;
 
 #[repr(C)]
@@ -211,8 +213,6 @@ struct EnemyResistProfile {
     poise_max: f32,
     poise_recover: f32,
     poise_broken: bool,
-    /// `[标准, 斩击, 打击, 突刺, 魔力, 火, 雷, 圣]`
-    damage_cuts: [f32; 8],
     /// `[出血, 冻伤, 腐败, 中毒, 催眠]` -> `(raw_resist, has_immunity_speffect)`
     status_resists: [(u16, bool); 5],
     /// `CSChrResistModule`: `(remaining[7], max[7])` in order `[0=毒, 1=腐败, 2=出血, 3=咒死, 4=冻伤, 5=催眠, 6=发狂]`
@@ -226,6 +226,9 @@ struct ResolvedTarget {
     name: String,
     is_locked: bool,
     source_layer: u8,
+    screen_anchor: TargetScreenAnchor,
+    tag_screen_pos: Option<[f32; 2]>,
+    cam_diag: Option<String>,
     profile: EnemyResistProfile,
 }
 
@@ -241,6 +244,7 @@ struct EnemySample {
 struct PolledPlayer {
     selector: u32,
     name: String,
+    archetype: Option<u8>,
     level: Option<u32>,
     ping_ms: Option<u32>,
     hp: Option<i32>,
@@ -303,6 +307,7 @@ struct FinishedReport {
 struct PlayerCombatStats {
     selector: u32,
     name: String,
+    archetype: Option<u8>,
     is_local: bool,
     level: Option<u32>,
     ping_ms: Option<u32>,
@@ -334,22 +339,18 @@ struct FightHistoryEntry {
 
 #[derive(Debug, Clone)]
 struct LastCombatSummary {
+    player_count: u8,
     player_damage: u64,
     other_enemy_damage: u64,
     dps: u64,
-    peak_dps: u64,
     max_hit: u64,
-    hits: u32,
     dodges: u32,
     taken_damage: u64,
-    taken_hits: u32,
     run_player_damage: u64,
     duration_ms: u64,
     finished_at_ms: u64,
-    dps_history: Vec<u32>,
     party_rows: Vec<PlayerHudRow>,
     mvp: Option<MvpHudInfo>,
-    header_label: String,
     total_enemy_damage: u64,
     report_text: String,
 }
@@ -430,6 +431,7 @@ impl CombatSession {
         &mut self,
         selector: u32,
         name: String,
+        archetype: Option<u8>,
         level: Option<u32>,
     ) -> usize {
         if let Some(idx) = self.players.iter().position(|p| p.is_local) {
@@ -439,6 +441,9 @@ impl CombatSession {
             if !name.is_empty() && name != "我" {
                 self.players[idx].name = name;
             }
+            if archetype.is_some() {
+                self.players[idx].archetype = archetype;
+            }
             if level.is_some() {
                 self.players[idx].level = level;
             }
@@ -447,6 +452,7 @@ impl CombatSession {
         self.players.push(PlayerCombatStats {
             selector,
             name: if name.is_empty() { "我".into() } else { name },
+            archetype,
             is_local: true,
             level,
             ping_ms: None,
@@ -465,7 +471,12 @@ impl CombatSession {
 
     fn sync_players(&mut self, local_player: Option<&PolledPlayer>, teammates: &[PolledPlayer]) {
         if let Some(local) = local_player {
-            let idx = self.ensure_local_slot(local.selector, local.name.clone(), local.level);
+            let idx = self.ensure_local_slot(
+                local.selector,
+                local.name.clone(),
+                local.archetype,
+                local.level,
+            );
             let p = &mut self.players[idx];
             if !p.was_dead && local.is_dead {
                 p.deaths = p.deaths.saturating_add(1);
@@ -504,6 +515,9 @@ impl CombatSession {
                 if !mate.name.is_empty() && !mate.name.starts_with("队友") {
                     p.name = mate.name.clone();
                 }
+                if mate.archetype.is_some() {
+                    p.archetype = mate.archetype;
+                }
                 if mate.level.is_some() {
                     p.level = mate.level;
                 }
@@ -535,6 +549,9 @@ impl CombatSession {
                 // Reconnected teammate got a new entity selector: merge stats & reset HP baseline
                 let p = &mut self.players[idx];
                 p.selector = mate.selector;
+                if mate.archetype.is_some() {
+                    p.archetype = mate.archetype;
+                }
                 if mate.level.is_some() {
                     p.level = mate.level;
                 }
@@ -548,6 +565,7 @@ impl CombatSession {
                 self.players.push(PlayerCombatStats {
                     selector: mate.selector,
                     name: mate.name.clone(),
+                    archetype: mate.archetype,
                     is_local: false,
                     level: mate.level,
                     ping_ms: mate.ping_ms,
@@ -714,49 +732,79 @@ impl CombatSession {
     }
 
     fn build_party_rows(&self, now_ms: u64, mvp_selector: Option<u32>) -> Vec<PlayerHudRow> {
-        if self.players.len() <= 1 {
-            return Vec::new();
-        }
         let duration_ms = now_ms.saturating_sub(self.start_ms.unwrap_or(now_ms));
         let duration_secs = (duration_ms.max(100) as f64) / 1000.0;
         let total = self.total_all_damage();
         let other = self.total_other_damage();
+        let solo_empty = self.players.is_empty();
 
-        let mut rows: Vec<PlayerHudRow> = self
-            .players
-            .iter()
-            .map(|p| {
-                let dps = (p.damage as f64 / duration_secs).round() as u64;
-                let share_pct = if total > 0 {
-                    ((p.damage as f64) * 100.0 / (total as f64)).round().clamp(0.0, 100.0) as u8
-                } else {
-                    0
-                };
-                PlayerHudRow {
-                    name: p.name.clone(),
-                    is_local: p.is_local,
-                    is_mvp: mvp_selector == Some(p.selector),
-                    level: p.level,
-                    ping_ms: p.ping_ms,
-                    damage: p.damage,
-                    taken_damage: p.taken_damage,
-                    deaths: p.deaths,
-                    dps,
-                    share_pct,
-                    color_idx: p.color_idx,
-                }
-            })
-            .collect();
+        let mut rows: Vec<PlayerHudRow> = if solo_empty {
+            let dps = (self.player_damage as f64 / duration_secs).round() as u64;
+            let share_pct = if total > 0 {
+                ((self.player_damage as f64) * 100.0 / (total as f64))
+                    .round()
+                    .clamp(0.0, 100.0) as u8
+            } else {
+                100
+            };
+            vec![PlayerHudRow {
+                name: "我".to_string(),
+                archetype: None,
+                is_local: true,
+                is_mvp: false,
+                level: None,
+                ping_ms: None,
+                damage: self.player_damage,
+                taken_damage: self.player_taken_damage,
+                deaths: 0,
+                dps,
+                share_pct,
+                color_idx: 0,
+            }]
+        } else {
+            self.players
+                .iter()
+                .map(|p| {
+                    let dps = (p.damage as f64 / duration_secs).round() as u64;
+                    let share_pct = if total > 0 {
+                        ((p.damage as f64) * 100.0 / (total as f64))
+                            .round()
+                            .clamp(0.0, 100.0) as u8
+                    } else if self.players.len() == 1 && other == 0 {
+                        100
+                    } else {
+                        0
+                    };
+                    PlayerHudRow {
+                        name: p.name.clone(),
+                        archetype: p.archetype,
+                        is_local: p.is_local,
+                        is_mvp: mvp_selector == Some(p.selector),
+                        level: p.level,
+                        ping_ms: p.ping_ms,
+                        damage: p.damage,
+                        taken_damage: p.taken_damage,
+                        deaths: p.deaths,
+                        dps,
+                        share_pct,
+                        color_idx: p.color_idx,
+                    }
+                })
+                .collect()
+        };
 
         if other > 0 {
             let dps = (other as f64 / duration_secs).round() as u64;
             let share_pct = if total > 0 {
-                ((other as f64) * 100.0 / (total as f64)).round().clamp(0.0, 100.0) as u8
+                ((other as f64) * 100.0 / (total as f64))
+                    .round()
+                    .clamp(0.0, 100.0) as u8
             } else {
                 0
             };
             rows.push(PlayerHudRow {
                 name: "骨灰/异常".to_string(),
+                archetype: None,
                 is_local: false,
                 is_mvp: false,
                 level: None,
@@ -984,31 +1032,19 @@ impl CombatSession {
             party_log
         );
 
-        let header_label = if coop_mode {
-            let tag = if self.cleared { "上场结算" } else { "上场战败" };
-            format!("{tag} · 第{}幕 {room_label} ({}人联机)", self.act, self.players.len())
-        } else {
-            let tag = if self.cleared { "上场结算" } else { "上场战败" };
-            format!("{tag} · 第{}幕 {room_label}", self.act)
-        };
-
         let summary = LastCombatSummary {
+            player_count: self.players.len().max(1).min(u8::MAX as usize) as u8,
             player_damage: self.player_damage,
             other_enemy_damage: other_damage,
             dps: if coop_mode { team_dps } else { local_dps },
-            peak_dps: self.peak_dps.max(if coop_mode { team_dps } else { local_dps }),
             max_hit,
-            hits: self.player_hits,
             dodges: self.dodges,
             taken_damage: self.player_taken_damage,
-            taken_hits: self.player_taken_hits,
             run_player_damage,
             duration_ms,
             finished_at_ms,
-            dps_history: self.dps_history.clone(),
             party_rows,
             mvp: mvp_info,
-            header_label,
             total_enemy_damage: total_all,
             report_text: banner.clone(),
         };
@@ -1037,9 +1073,7 @@ struct MeterState {
     prev_status_buildup: [i32; 7],
     prev_status_max: [i32; 7],
     status_procs: [u8; 7],
-    weak_track_selector: Option<u32>,
-    prev_primary_weak: Option<String>,
-    weak_change_note: Option<(String, u64)>,
+    status_proc_flash_until_ms: [u64; 7],
     last_diag_key: Option<(u32, i32, u8)>,
     last_none_sig: Option<(bool, bool, bool, bool, usize, usize, Option<String>)>,
     last_roster_key: Vec<(u32, String)>,
@@ -1067,9 +1101,7 @@ impl Default for MeterState {
             prev_status_buildup: [0; 7],
             prev_status_max: [0; 7],
             status_procs: [0; 7],
-            weak_track_selector: None,
-            prev_primary_weak: None,
-            weak_change_note: None,
+            status_proc_flash_until_ms: [0; 7],
             last_diag_key: None,
             last_none_sig: None,
             last_roster_key: Vec::new(),
@@ -1106,9 +1138,7 @@ impl MeterState {
         self.prev_status_buildup = [0; 7];
         self.prev_status_max = [0; 7];
         self.status_procs = [0; 7];
-        self.weak_track_selector = None;
-        self.prev_primary_weak = None;
-        self.weak_change_note = None;
+        self.status_proc_flash_until_ms = [0; 7];
     }
 
     fn on_run_start(&mut self) -> Option<FinishedReport> {
@@ -1188,11 +1218,11 @@ impl MeterState {
             let dmg = hit.damage as u64;
             s.player_taken_damage = s.player_taken_damage.saturating_add(dmg);
             s.player_taken_hits = s.player_taken_hits.saturating_add(1);
-            let (sel, name, level) = self.cached_local_player.as_ref().map_or_else(
-                || (u32::MAX, "我".to_string(), None),
-                |p| (p.selector, p.name.clone(), p.level),
+            let (sel, name, arch, level) = self.cached_local_player.as_ref().map_or_else(
+                || (u32::MAX, "我".to_string(), None, None),
+                |p| (p.selector, p.name.clone(), p.archetype, p.level),
             );
-            let idx = s.ensure_local_slot(sel, name, level);
+            let idx = s.ensure_local_slot(sel, name, arch, level);
             s.players[idx].taken_damage = s.players[idx].taken_damage.saturating_add(dmg);
         } else {
             if s.start_ms.is_none() && self.last_uptime_ms > 0 {
@@ -1210,11 +1240,11 @@ impl MeterState {
                 }
                 s.record_recent_damage(self.last_uptime_ms, dmg);
                 s.local_unmatched_hit_dmg = s.local_unmatched_hit_dmg.saturating_add(dmg);
-                let (sel, name, level) = self.cached_local_player.as_ref().map_or_else(
-                    || (u32::MAX, "我".to_string(), None),
-                    |p| (p.selector, p.name.clone(), p.level),
+                let (sel, name, arch, level) = self.cached_local_player.as_ref().map_or_else(
+                    || (u32::MAX, "我".to_string(), None, None),
+                    |p| (p.selector, p.name.clone(), p.archetype, p.level),
                 );
-                let idx = s.ensure_local_slot(sel, name, level);
+                let idx = s.ensure_local_slot(sel, name, arch, level);
                 s.players[idx].damage = s.players[idx].damage.saturating_add(dmg);
                 s.players[idx].hits = s.players[idx].hits.saturating_add(1);
                 s.players[idx].max_hit = s.players[idx].max_hit.max(dmg);
@@ -1340,59 +1370,28 @@ impl MeterState {
 
         if let Some(res) = poll.target.filter(|t| t.is_locked) {
             self.last_none_sig = None;
-            let mut target_hud = build_target_hud_info(
-                res.name.clone(),
-                res.is_locked,
-                &res.profile,
-            );
-            // Status proc detection on the same locked target
             if self.status_track_selector != Some(res.selector) {
                 self.status_track_selector = Some(res.selector);
                 self.prev_status_buildup = [0; 7];
                 self.prev_status_max = [0; 7];
                 self.status_procs = [0; 7];
+                self.status_proc_flash_until_ms = [0; 7];
             }
-            for g in &mut target_hud.status_gauges {
-                let k = (g.kind as usize).min(6);
-                let prev_b = self.prev_status_buildup[k];
-                let prev_m = self.prev_status_max[k];
-                if prev_m > 0
-                    && prev_b >= (prev_m * 6 / 10).max(1)
-                    && (g.max > prev_m + 10 || (g.buildup == 0 && prev_b >= prev_m * 85 / 100))
-                {
-                    self.status_procs[k] = self.status_procs[k].saturating_add(1);
-                }
-                self.prev_status_buildup[k] = g.buildup;
-                self.prev_status_max[k] = g.max;
-                g.procs = self.status_procs[k];
-            }
-
-            // Phase-change primary weakness shift detection
-            let cur_primary = target_hud.weak_tags.first().map(|(lbl, _)| {
-                lbl.split_whitespace().next().unwrap_or(lbl.as_str()).to_string()
-            });
-            if self.weak_track_selector != Some(res.selector) {
-                self.weak_track_selector = Some(res.selector);
-                self.prev_primary_weak = cur_primary;
-                self.weak_change_note = None;
-            } else if let (Some(prev), Some(cur)) = (&self.prev_primary_weak, &cur_primary)
-                && prev != cur
-            {
-                self.weak_change_note = Some((
-                    format!("阶段弱点变更：{prev} → {cur}"),
-                    self.last_uptime_ms,
-                ));
-                self.prev_primary_weak = Some(cur.clone());
-            } else if cur_primary.is_some() {
-                self.prev_primary_weak = cur_primary;
-            }
-
+            let target_hud = build_target_hud_info(
+                res.is_locked,
+                &res.profile,
+                &mut self.prev_status_buildup,
+                &mut self.prev_status_max,
+                &mut self.status_procs,
+                &mut self.status_proc_flash_until_ms,
+                self.last_uptime_ms,
+            );
             self.cached_target = Some(target_hud);
             let key = (res.selector, res.npc_param_id, res.source_layer);
             if self.last_diag_key != Some(key) {
                 self.last_diag_key = Some(key);
                 logs.push(format!(
-                    "target_diag layer={} locked_flag={} locked_handle=0x{:08x} boss_slots={} tag_slots={} resolved_sel=0x{:08x} npc_param={} hp={}/{} poise={:.1}/{:.1} resist_ok={} name=\"{}\" cuts={:?}",
+                    "target_diag layer={} locked_flag={} locked_handle=0x{:08x} boss_slots={} tag_slots={} resolved_sel=0x{:08x} npc_param={} hp={}/{} poise={:.1}/{:.1} resist_ok={} name=\"{}\" anchor=({},{:.3},{:.3}) tag_pos={:?} cam={}",
                     res.source_layer,
                     poll.locked_flag,
                     poll.locked_handle_raw,
@@ -1406,7 +1405,11 @@ impl MeterState {
                     res.profile.poise_max,
                     res.profile.live_resists.is_some(),
                     res.name,
-                    res.profile.damage_cuts
+                    res.screen_anchor.valid,
+                    res.screen_anchor.norm_x,
+                    res.screen_anchor.norm_y,
+                    res.tag_screen_pos,
+                    res.cam_diag.as_deref().unwrap_or("-"),
                 ));
             }
         } else {
@@ -1448,12 +1451,7 @@ impl MeterState {
         if !self.in_run || !self.hud_visible {
             return HudSnapshot::default();
         }
-        let mut target = self.cached_target.clone();
-        let weak_change_note = self
-            .weak_change_note
-            .as_ref()
-            .filter(|(_, ts)| uptime_ms.saturating_sub(*ts) < WEAK_CHANGE_NOTE_MS)
-            .map(|(note, _)| note.clone());
+        let target = self.cached_target.clone();
 
         if let Some(s) = self.active.as_ref() {
             let now = if s.cleared {
@@ -1464,53 +1462,28 @@ impl MeterState {
             let dur_ms = now.saturating_sub(s.start_ms.unwrap_or(now));
             let display_dur_ms = (dur_ms / 100) * 100;
             let party_rows = s.build_party_rows(now, None);
-            let coop = party_rows.len() > 1;
+            let coop = s.players.len() > 1;
             let total_all = s.total_all_damage();
             let duration_secs = (dur_ms.max(100) as f64) / 1000.0;
             let team_dps = (total_all as f64 / duration_secs).round() as u64;
-            let recent_dps = s.recent_dps(now);
             let active_dps = if coop { team_dps } else { s.live_dps(now) };
-            let ttk_basis = if recent_dps > 0 { recent_dps } else { active_dps };
-            if let Some(t) = target.as_mut()
-                && !s.cleared
-                && t.hp > 0
-                && ttk_basis > 0
-            {
-                t.ttk_secs = Some(((t.hp as f64 / ttk_basis as f64).ceil() as u32).clamp(1, 9999));
-            }
             let new_max_hit_highlight = s
                 .new_max_hit_at_ms
                 .is_some_and(|ts| uptime_ms.saturating_sub(ts) < MAX_HIT_HIGHLIGHT_MS);
-            let header_label = if coop {
-                format!(
-                    "第{}幕 · {} ({}人联机)",
-                    s.act,
-                    room_kind_label(s.room_kind),
-                    s.players.len()
-                )
-            } else {
-                format!("第{}幕 · {}", s.act, room_kind_label(s.room_kind))
-            };
             return HudSnapshot {
                 visible: true,
                 in_combat: !s.cleared,
-                header_label,
+                player_count: s.players.len().max(1).min(u8::MAX as usize) as u8,
                 player_damage: if coop { total_all } else { s.player_damage },
                 total_enemy_damage: total_all,
                 other_enemy_damage: s.total_other_damage(),
                 dps: active_dps,
-                recent_dps,
-                peak_dps: s.peak_dps.max(active_dps),
                 max_hit: s.max_player_hit.max(0) as u64,
                 new_max_hit_highlight,
-                hits: s.player_hits,
                 dodges: s.dodges,
                 taken_damage: s.player_taken_damage,
-                taken_hits: s.player_taken_hits,
                 run_player_damage: self.run_total_damage.saturating_add(s.player_damage),
                 duration_ms: display_dur_ms,
-                weak_change_note,
-                dps_history: s.dps_history.clone(),
                 party_rows,
                 mvp: None,
                 target,
@@ -1524,8 +1497,8 @@ impl MeterState {
             return HudSnapshot {
                 visible: true,
                 in_combat: false,
-                header_label: last.header_label.clone(),
-                player_damage: if last.party_rows.len() > 1 {
+                player_count: last.player_count,
+                player_damage: if last.player_count > 1 {
                     last.total_enemy_damage
                 } else {
                     last.player_damage
@@ -1533,18 +1506,12 @@ impl MeterState {
                 total_enemy_damage: last.total_enemy_damage,
                 other_enemy_damage: last.other_enemy_damage,
                 dps: last.dps,
-                recent_dps: 0,
-                peak_dps: last.peak_dps,
                 max_hit: last.max_hit,
                 new_max_hit_highlight: false,
-                hits: last.hits,
                 dodges: last.dodges,
                 taken_damage: last.taken_damage,
-                taken_hits: last.taken_hits,
                 run_player_damage: last.run_player_damage,
                 duration_ms: last.duration_ms,
-                weak_change_note,
-                dps_history: last.dps_history.clone(),
                 party_rows: last.party_rows.clone(),
                 mvp: last.mvp.clone(),
                 target,
@@ -1555,10 +1522,8 @@ impl MeterState {
             return HudSnapshot {
                 visible: true,
                 in_combat: false,
-                header_label: "目标侦测".to_string(),
                 run_player_damage: self.run_total_damage,
                 dodges: self.run_dodges,
-                weak_change_note,
                 target: Some(t),
                 ..Default::default()
             };
@@ -1568,106 +1533,16 @@ impl MeterState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_target_hud_info(
-    name: String,
     is_locked: bool,
     profile: &EnemyResistProfile,
+    prev_buildup: &mut [i32; 7],
+    prev_max: &mut [i32; 7],
+    procs: &mut [u8; 7],
+    flash_until: &mut [u64; 7],
+    now_ms: u64,
 ) -> TargetHudInfo {
-    let valid: Vec<(usize, f32)> = profile
-        .damage_cuts
-        .iter()
-        .copied()
-        .enumerate()
-        .filter(|(_, r)| r.is_finite() && *r > 0.0 && *r <= 5.0)
-        .collect();
-
-    let mut weak_tags: Vec<(String, u8)> = Vec::new();
-    let mut weak_is_true_vuln = false;
-    let mut balanced_text = None;
-    let mut resist_tags: Vec<String> = Vec::new();
-
-    if !valid.is_empty() {
-        let mut weak: Vec<(usize, f32)> =
-            valid.iter().copied().filter(|(_, r)| *r >= 1.05).collect();
-        weak.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-        if !weak.is_empty() {
-            weak_is_true_vuln = true;
-            weak_tags = weak
-                .into_iter()
-                .take(3)
-                .map(|(i, r)| {
-                    let bonus = ((r - 1.0) * 100.0).round() as i32;
-                    (format!("{} +{bonus}%", DAMAGE_TYPE_LABELS[i]), i as u8)
-                })
-                .collect();
-        } else {
-            let max_rate = valid
-                .iter()
-                .map(|(_, r)| *r)
-                .fold(f32::NEG_INFINITY, f32::max);
-            let min_rate = valid.iter().map(|(_, r)| *r).fold(f32::INFINITY, f32::min);
-            if max_rate - min_rate <= 0.03 {
-                let neg = ((1.0 - max_rate) * 100.0).round() as i32;
-                balanced_text = Some(format!("全属性均衡 (减伤 {neg}%)"));
-            } else {
-                let mut best: Vec<(usize, f32)> = valid
-                    .iter()
-                    .copied()
-                    .filter(|(_, r)| max_rate - *r <= 0.0501)
-                    .collect();
-                best.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                weak_tags = best
-                    .into_iter()
-                    .take(3)
-                    .map(|(i, r)| {
-                        let label = if r > 1.005 {
-                            let bonus = ((r - 1.0) * 100.0).round() as i32;
-                            format!("{} +{bonus}%", DAMAGE_TYPE_LABELS[i])
-                        } else {
-                            let neg = ((1.0 - r) * 100.0).round() as i32;
-                            format!("{} {neg}%", DAMAGE_TYPE_LABELS[i])
-                        };
-                        (label, i as u8)
-                    })
-                    .collect();
-            }
-        }
-
-        let mut high_res: Vec<(usize, f32)> =
-            valid.iter().copied().filter(|(_, r)| *r <= 0.6501).collect();
-        high_res.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-        resist_tags = high_res
-            .into_iter()
-            .take(3)
-            .map(|(i, r)| {
-                let neg = ((1.0 - r) * 100.0).round() as i32;
-                format!("{} {neg}%", DAMAGE_TYPE_LABELS[i])
-            })
-            .collect();
-    }
-
-    let mut vulnerable: Vec<(usize, u16)> = Vec::new();
-    let mut immune: Vec<usize> = Vec::new();
-    for (idx, &(raw, has_imm_sp)) in profile.status_resists.iter().enumerate() {
-        if raw == 0 || raw >= 999 || has_imm_sp {
-            immune.push(idx);
-        } else if raw <= 450 {
-            vulnerable.push((idx, raw));
-        }
-    }
-    vulnerable.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-
-    let status_vuln = vulnerable
-        .into_iter()
-        .take(3)
-        .map(|(idx, _)| (STATUS_LABELS[idx].to_string(), idx as u8))
-        .collect();
-    let status_immune = immune
-        .into_iter()
-        .map(|idx| STATUS_LABELS[idx].to_string())
-        .collect();
-
     let (poise_cur_tenths, poise_max_tenths, poise_recover_tenths, poise_broken) =
         if profile.poise_max.is_finite() && profile.poise_max > 0.05 {
             let max_t = (profile.poise_max * 10.0).round().max(1.0) as u32;
@@ -1682,97 +1557,94 @@ fn build_target_hud_info(
             (0, 0, 0, false)
         };
 
-    let status_gauges = build_status_gauges(profile);
+    let status_gauges = build_active_status_gauges(
+        profile,
+        prev_buildup,
+        prev_max,
+        procs,
+        flash_until,
+        now_ms,
+    );
 
     TargetHudInfo {
-        name,
         is_locked,
-        hp: profile.hp,
-        max_hp: profile.max_hp,
-        ttk_secs: None,
         poise_cur_tenths,
         poise_max_tenths,
         poise_recover_tenths,
         poise_broken,
-        weak_tags,
-        weak_is_true_vuln,
-        balanced_text,
-        resist_tags,
-        status_vuln,
-        status_immune,
         status_gauges,
     }
 }
 
-fn build_status_gauges(profile: &EnemyResistProfile) -> Vec<StatusGaugeHud> {
+/// 严格按「BOSS 累计了什么异常属性，就只显示什么属性」构建异常积蓄条（外加 1.2s 触发瞬间闪回确认）。
+fn build_active_status_gauges(
+    profile: &EnemyResistProfile,
+    prev_buildup: &mut [i32; 7],
+    prev_max: &mut [i32; 7],
+    procs: &mut [u8; 7],
+    flash_until: &mut [u64; 7],
+    now_ms: u64,
+) -> Vec<StatusGaugeHud> {
     let Some((rem, max)) = profile.live_resists else {
         return Vec::new();
     };
-    // Primary 5 statuses mapped to CSChrResistModule indices:
-    // 0=出血->2, 1=冻伤->4, 2=腐败->1, 3=中毒->0, 4=催眠->5
-    const PRIMARY_MOD_IDX: [usize; 5] = [2, 4, 1, 0, 5];
+    // 0=出血->2, 1=冻伤->4, 2=腐败->1, 3=中毒->0, 4=催眠->5, 5=发狂->6, 6=咒死->3
+    const ALL_STATUSES: [(u8, &str, usize); 7] = [
+        (0, "出血", 2),
+        (1, "冻伤", 4),
+        (2, "腐败", 1),
+        (3, "中毒", 0),
+        (4, "催眠", 5),
+        (5, "发狂", 6),
+        (6, "咒死", 3),
+    ];
 
-    let mut active_gauges: Vec<(f32, usize, StatusGaugeHud)> = Vec::new();
-    let mut idle_gauges: Vec<StatusGaugeHud> = Vec::new();
-
-    for (kind, &mod_idx) in PRIMARY_MOD_IDX.iter().enumerate() {
+    let mut active_gauges: Vec<(f32, u8, StatusGaugeHud)> = Vec::new();
+    for &(kind, label, mod_idx) in &ALL_STATUSES {
+        let k = kind as usize;
         let mod_max = max[mod_idx];
         let mod_rem = rem[mod_idx];
         if mod_max <= 0 || mod_max >= 99_999 {
             continue;
         }
-        let (raw, has_imm_sp) = profile.status_resists[kind];
-        let is_param_immune = raw == 0 || raw >= 999 || has_imm_sp;
-        let has_real_buildup = mod_rem < mod_max;
-        if is_param_immune && !has_real_buildup {
+        let buildup = (mod_max - mod_rem).clamp(0, mod_max);
+        let prev_b = prev_buildup[k];
+        let prev_m = prev_max[k];
+        if prev_m > 0
+            && prev_b >= (prev_m * 6 / 10).max(1)
+            && (mod_max > prev_m + 10 || (buildup == 0 && prev_b >= prev_m * 85 / 100))
+        {
+            procs[k] = procs[k].saturating_add(1);
+            flash_until[k] = now_ms.saturating_add(STATUS_PROC_FLASH_MS);
+        }
+        prev_buildup[k] = buildup;
+        prev_max[k] = mod_max;
+
+        let just_procced = flash_until[k] > now_ms;
+        if buildup <= 0 && !just_procced {
             continue;
         }
-        let buildup = (mod_max - mod_rem).clamp(0, mod_max);
-        let gauge = StatusGaugeHud {
-            label: STATUS_LABELS[kind].to_string(),
-            kind: kind as u8,
-            buildup,
-            max: mod_max,
-            procs: 0,
-        };
-        if buildup > 0 {
-            let ratio = buildup as f32 / mod_max.max(1) as f32;
-            active_gauges.push((ratio, kind, gauge));
+        let ratio = if just_procced && buildup == 0 {
+            1.0
         } else {
-            idle_gauges.push(gauge);
-        }
-    }
-
-    // Secondary statuses (发狂 / 咒死): show only while actively building up
-    for (order_idx, &(kind, label, mod_idx)) in [(5u8, "发狂", 6usize), (6u8, "咒死", 3usize)]
-        .iter()
-        .enumerate()
-    {
-        let mod_max = max[mod_idx];
-        let mod_rem = rem[mod_idx];
-        if mod_max > 0 && mod_max < 99_999 && mod_rem < mod_max {
-            let buildup = (mod_max - mod_rem).clamp(0, mod_max);
-            if buildup > 0 {
-                let ratio = buildup as f32 / mod_max.max(1) as f32;
-                active_gauges.push((
-                    ratio,
-                    5 + order_idx,
-                    StatusGaugeHud {
-                        label: label.to_string(),
-                        kind,
-                        buildup,
-                        max: mod_max,
-                        procs: 0,
-                    },
-                ));
-            }
-        }
+            buildup as f32 / mod_max.max(1) as f32
+        };
+        active_gauges.push((
+            ratio,
+            kind,
+            StatusGaugeHud {
+                label: label.to_string(),
+                kind,
+                buildup,
+                max: mod_max,
+                procs: procs[k],
+                just_procced,
+            },
+        ));
     }
 
     active_gauges.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    let mut out: Vec<StatusGaugeHud> = active_gauges.into_iter().map(|(_, _, g)| g).collect();
-    out.extend(idle_gauges);
-    out
+    active_gauges.into_iter().map(|(_, _, g)| g).collect()
 }
 
 fn safe_read_dl_string<T: eldenring::dltx::DLStringKind>(dl: &DLString<T>) -> Option<String> {
@@ -1845,6 +1717,168 @@ fn safe_read_player_level(player: &PlayerIns) -> Option<u32> {
     }))
     .ok()
     .flatten()
+}
+
+fn safe_read_player_archetype(player: &PlayerIns) -> Option<u8> {
+    catch_unwind(AssertUnwindSafe(|| {
+        let pgd_ptr = player.player_game_data.as_ptr();
+        if !is_valid_user_ptr(pgd_ptr as usize) {
+            return None;
+        }
+        let arch = unsafe { (*pgd_ptr).archetype };
+        (arch <= 9).then_some(arch)
+    }))
+    .ok()
+    .flatten()
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CamParams {
+    right: [f32; 3],
+    up: [f32; 3],
+    forward: [f32; 3],
+    pos: [f32; 3],
+    fov_y_rad: f32,
+    aspect: f32,
+}
+
+#[inline]
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn project_world_to_norm_screen(
+    cam: CamParams,
+    target_world: [f32; 3],
+    is_locked: bool,
+) -> Option<(f32, f32, f32)> {
+    let fov_y = if cam.fov_y_rad.is_finite() && (0.1..=2.8).contains(&cam.fov_y_rad) {
+        cam.fov_y_rad
+    } else if cam.fov_y_rad.is_finite() && (10.0..=165.0).contains(&cam.fov_y_rad) {
+        cam.fov_y_rad.to_radians()
+    } else {
+        return None;
+    };
+    let aspect = if cam.aspect.is_finite() && (0.5..=5.0).contains(&cam.aspect) {
+        cam.aspect
+    } else {
+        16.0 / 9.0
+    };
+    let d = [
+        target_world[0] - cam.pos[0],
+        target_world[1] - cam.pos[1],
+        target_world[2] - cam.pos[2],
+    ];
+    let x_cam = dot3(d, cam.right);
+    let y_cam = dot3(d, cam.up);
+    let raw_z = dot3(d, cam.forward);
+    if !x_cam.is_finite() || !y_cam.is_finite() || !raw_z.is_finite() {
+        return None;
+    }
+    let depth = if is_locked { raw_z.abs() } else { raw_z };
+    if depth < 0.25 {
+        return None;
+    }
+    let tan_half_y = (fov_y * 0.5).tan();
+    let tan_half_x = tan_half_y * aspect;
+    if tan_half_x < 1e-4 || tan_half_y < 1e-4 {
+        return None;
+    }
+    let ndc_x = x_cam / (depth * tan_half_x);
+    let ndc_y = y_cam / (depth * tan_half_y);
+    let nx = ndc_x * 0.5 + 0.5;
+    let ny = 0.5 - ndc_y * 0.5;
+    (nx.is_finite() && ny.is_finite()).then_some((nx, ny, raw_z))
+}
+
+fn read_active_cam_params(world: &WorldChrMan) -> Option<CamParams> {
+    let from_cam = |cam: &CSCam| -> Option<CamParams> {
+        let m = &cam.matrix;
+        let p = [m.3.0, m.3.1, m.3.2];
+        let r = [m.0.0, m.0.1, m.0.2];
+        let u = [m.1.0, m.1.1, m.1.2];
+        let f = [m.2.0, m.2.1, m.2.2];
+        if !p.iter().chain(r.iter()).chain(u.iter()).chain(f.iter()).all(|v| v.is_finite()) {
+            return None;
+        }
+        let r_len2 = dot3(r, r);
+        let u_len2 = dot3(u, u);
+        let f_len2 = dot3(f, f);
+        if !(0.25..=4.0).contains(&r_len2)
+            || !(0.25..=4.0).contains(&u_len2)
+            || !(0.25..=4.0).contains(&f_len2)
+        {
+            return None;
+        }
+        Some(CamParams {
+            right: r,
+            up: u,
+            forward: f,
+            pos: p,
+            fov_y_rad: cam.fov,
+            aspect: cam.aspect_ratio,
+        })
+    };
+
+    if let Ok(cam_man) = unsafe { CSCamera::instance() } {
+        let ptr = unsafe {
+            (std::ptr::addr_of!(cam_man.pers_cam_1) as *const usize).read_unaligned()
+        };
+        if is_valid_user_ptr(ptr)
+            && ptr.is_multiple_of(8)
+            && let Some(cp) = from_cam(unsafe { &*(ptr as *const CSCam) })
+        {
+            return Some(cp);
+        }
+    }
+    if let Some(chr_cam_ptr) = world.chr_cam {
+        let addr = chr_cam_ptr.as_ptr() as usize;
+        if is_valid_user_ptr(addr) && addr.is_multiple_of(8) {
+            let chr_cam = unsafe { chr_cam_ptr.as_ref() };
+            return from_cam(&chr_cam.pers_cam);
+        }
+    }
+    None
+}
+
+fn read_locked_target_screen_anchor_fast() -> TargetScreenAnchor {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Ok(world) = (unsafe { WorldChrMan::instance() }) else {
+            return TargetScreenAnchor::default();
+        };
+        let Some(player) = world.main_player.as_ref() else {
+            return TargetScreenAnchor::default();
+        };
+        if !player.chr_ins.is_locked_on {
+            return TargetScreenAnchor::default();
+        }
+        let cam = match read_active_cam_params(world) {
+            Some(c) => c,
+            None => return TargetScreenAnchor::default(),
+        };
+        let lp = player.chr_ins.lock_on_target_position;
+        let mut target_world = [lp.0, lp.1, lp.2];
+        let mut sel = player.locked_on_enemy.selector.0;
+        if sel == u32::MAX || !target_world.iter().all(|v| v.is_finite()) {
+            if let Some(chr) = lookup_chr_by_handle(world, &player.locked_on_enemy) {
+                let p = chr.modules.physics.position;
+                target_world = [p.0, p.1 + 1.6, p.2];
+                sel = chr.field_ins_handle.selector.0;
+            } else {
+                return TargetScreenAnchor::default();
+            }
+        }
+        let Some((nx, ny, _)) = project_world_to_norm_screen(cam, target_world, true) else {
+            return TargetScreenAnchor::default();
+        };
+        TargetScreenAnchor {
+            valid: true,
+            selector: sel,
+            norm_x: nx,
+            norm_y: ny,
+        }
+    }))
+    .unwrap_or_default()
 }
 
 #[inline]
@@ -2095,8 +2129,12 @@ fn read_resist_module(chr: &ChrIns) -> Option<([i32; 7], [i32; 7])> {
     .flatten()
 }
 
-fn extract_profile(chr: &ChrIns, params: &SoloParamRepository) -> Option<EnemyResistProfile> {
-    let npc = params.get::<NpcParam>(chr.npc_param_id as u32)?;
+fn extract_profile(chr: &ChrIns, params: Option<&SoloParamRepository>) -> Option<EnemyResistProfile> {
+    let live_resists = read_resist_module(chr);
+    let npc = params.and_then(|p| p.get::<NpcParam>(chr.npc_param_id as u32));
+    if npc.is_none() && live_resists.is_none() {
+        return None;
+    }
     let mut immune_flags = [false; 5];
     for entry in chr.special_effect.entries() {
         for (idx, &sp_id) in STATUS_IMMUNITY_SPEFFECTS.iter().enumerate() {
@@ -2121,6 +2159,23 @@ fn extract_profile(chr: &ChrIns, params: &SoloParamRepository) -> Option<EnemyRe
     } else {
         0.0
     };
+    let status_resists = if let Some(npc) = npc {
+        [
+            (npc.resist_blood(), immune_flags[0]),
+            (npc.resist_freeze(), immune_flags[1]),
+            (npc.resist_desease(), immune_flags[2]),
+            (npc.resist_poison(), immune_flags[3]),
+            (npc.resist_sleep(), immune_flags[4]),
+        ]
+    } else {
+        [
+            (100, immune_flags[0]),
+            (100, immune_flags[1]),
+            (100, immune_flags[2]),
+            (100, immune_flags[3]),
+            (100, immune_flags[4]),
+        ]
+    };
     Some(EnemyResistProfile {
         hp: chr.modules.data.hp,
         max_hp: chr.modules.data.max_hp,
@@ -2128,24 +2183,8 @@ fn extract_profile(chr: &ChrIns, params: &SoloParamRepository) -> Option<EnemyRe
         poise_max,
         poise_recover,
         poise_broken: sa.poise_broken_state,
-        damage_cuts: [
-            npc.neutral_damage_cut_rate(),
-            npc.slash_damage_cut_rate(),
-            npc.blow_damage_cut_rate(),
-            npc.thrust_damage_cut_rate(),
-            npc.magic_damage_cut_rate(),
-            npc.fire_damage_cut_rate(),
-            npc.thunder_damage_cut_rate(),
-            npc.dark_damage_cut_rate(),
-        ],
-        status_resists: [
-            (npc.resist_blood(), immune_flags[0]),
-            (npc.resist_freeze(), immune_flags[1]),
-            (npc.resist_desease(), immune_flags[2]),
-            (npc.resist_poison(), immune_flags[3]),
-            (npc.resist_sleep(), immune_flags[4]),
-        ],
-        live_resists: read_resist_module(chr),
+        status_resists,
+        live_resists,
     })
 }
 
@@ -2211,6 +2250,7 @@ fn read_live_world() -> LiveWorldPoll {
 
     let mut boss_handles: Vec<(FieldInsHandle, String)> = Vec::new();
     let mut tag_handles: Vec<(FieldInsHandle, f32)> = Vec::new();
+    let mut tag_screen_positions: HashMap<u32, [f32; 2]> = HashMap::new();
     let mut friend_names: HashMap<u32, String> = HashMap::new();
     let mut friend_tag_pings: HashMap<u32, u32> = HashMap::new();
     let mut enemy_tag_names: HashMap<u32, String> = HashMap::new();
@@ -2264,6 +2304,10 @@ fn read_live_world() -> LiveWorldPoll {
             for tag in &fe.enemy_chr_tag_displays {
                 if tag.is_visible && !tag.field_ins_handle.is_empty() {
                     tag_handles.push((tag.field_ins_handle, tag.last_update_time_delta));
+                    tag_screen_positions.insert(
+                        tag.field_ins_handle.selector.0,
+                        [tag.screen_pos.0, tag.screen_pos.1],
+                    );
                 }
             }
         }));
@@ -2286,6 +2330,7 @@ fn read_live_world() -> LiveWorldPoll {
         .cloned()
         .or_else(|| safe_read_player_game_name(player))
         .unwrap_or_else(|| "我".to_string());
+    let local_archetype = safe_read_player_archetype(player);
     let local_level = safe_read_player_level(player);
     let local_hp = player.chr_ins.modules.data.hp;
     let local_max_hp = player.chr_ins.modules.data.max_hp;
@@ -2293,6 +2338,7 @@ fn read_live_world() -> LiveWorldPoll {
     poll.local_player = Some(PolledPlayer {
         selector: local_sel,
         name: local_name,
+        archetype: local_archetype,
         level: local_level,
         ping_ms: None,
         hp: Some(local_hp.max(0)),
@@ -2341,6 +2387,7 @@ fn read_live_world() -> LiveWorldPoll {
                 .cloned()
                 .or_else(|| safe_read_player_game_name(mate))
                 .unwrap_or_else(|| format!("队友{}", poll.teammates.len() + 1));
+            let archetype = safe_read_player_archetype(mate);
             let level = safe_read_player_level(mate);
             let ping_ms = safe_read_player_steam_id(mate, &session_entries)
                 .and_then(query_steam_ping_ms)
@@ -2348,6 +2395,7 @@ fn read_live_world() -> LiveWorldPoll {
             poll.teammates.push(PolledPlayer {
                 selector: sel,
                 name,
+                archetype,
                 level,
                 ping_ms,
                 hp: Some(mate_hp.max(0)),
@@ -2551,22 +2599,22 @@ fn read_live_world() -> LiveWorldPoll {
         return poll;
     };
 
-    let params = match catch_unwind(AssertUnwindSafe(|| unsafe { SoloParamRepository::instance() })) {
+    let params_opt = match catch_unwind(AssertUnwindSafe(|| unsafe { SoloParamRepository::instance() })) {
         Ok(Ok(p)) => {
             poll.params_ok = true;
-            p
+            Some(p)
         }
         Ok(Err(e)) => {
             poll.params_err = Some(e.to_string());
-            return poll;
+            None
         }
         Err(_) => {
             poll.params_err = Some("panic".into());
-            return poll;
+            None
         }
     };
 
-    let Some(profile) = catch_unwind(AssertUnwindSafe(|| extract_profile(chr, params)))
+    let Some(profile) = catch_unwind(AssertUnwindSafe(|| extract_profile(chr, params_opt)))
         .ok()
         .flatten()
     else {
@@ -2581,12 +2629,56 @@ fn read_live_world() -> LiveWorldPoll {
         .or_else(|| enemy_tag_names.get(&chr.field_ins_handle.selector.0).cloned())
         .unwrap_or_else(|| "锁定目标".to_string());
 
+    let sel = chr.field_ins_handle.selector.0;
+    let lp = player.chr_ins.lock_on_target_position;
+    let target_world = if [lp.0, lp.1, lp.2].iter().all(|v| v.is_finite()) {
+        [lp.0, lp.1, lp.2]
+    } else {
+        let p = chr.modules.physics.position;
+        [p.0, p.1 + 1.6, p.2]
+    };
+    let (screen_anchor, cam_diag) = match catch_unwind(AssertUnwindSafe(|| {
+        let cam = read_active_cam_params(world)?;
+        let (nx, ny, raw_z) = project_world_to_norm_screen(cam, target_world, is_locked)?;
+        let diag = format!(
+            "pos=({:.1},{:.1},{:.1}) lock=({:.1},{:.1},{:.1}) fov={:.3} asp={:.3} raw_z={:.2}",
+            cam.pos[0],
+            cam.pos[1],
+            cam.pos[2],
+            target_world[0],
+            target_world[1],
+            target_world[2],
+            cam.fov_y_rad,
+            cam.aspect,
+            raw_z
+        );
+        Some((
+            TargetScreenAnchor {
+                valid: true,
+                selector: sel,
+                norm_x: nx,
+                norm_y: ny,
+            },
+            diag,
+        ))
+    }))
+    .ok()
+    .flatten()
+    {
+        Some((a, d)) => (a, Some(d)),
+        None => (TargetScreenAnchor::default(), None),
+    };
+    let tag_screen_pos = tag_screen_positions.get(&sel).copied();
+
     poll.target = Some(ResolvedTarget {
-        selector: chr.field_ins_handle.selector.0,
+        selector: sel,
         npc_param_id: chr.npc_param_id,
         name,
         is_locked,
         source_layer,
+        screen_anchor,
+        tag_screen_pos,
+        cam_diag,
         profile,
     });
     poll
@@ -2947,6 +3039,13 @@ extern "C" fn hook_on_tick(ctx: *const TowerTickContext) {
 
     if should_poll_hud {
         let poll = read_live_world();
+        let target_anchor = poll
+            .target
+            .as_ref()
+            .filter(|t| t.is_locked)
+            .map(|t| t.screen_anchor)
+            .unwrap_or_default();
+        overlay::update_target_anchor(target_anchor);
         let (hud, logs) = catch_unwind(AssertUnwindSafe(|| {
             let Ok(mut m) = meter().lock() else {
                 return (HudSnapshot::default(), Vec::new());
@@ -2960,6 +3059,11 @@ extern "C" fn hook_on_tick(ctx: *const TowerTickContext) {
         for line in logs {
             emit_log(line);
         }
+    } else if ctx.snapshot.active != 0 {
+        let fast_anchor = read_locked_target_screen_anchor_fast();
+        overlay::update_target_anchor(fast_anchor);
+    } else {
+        overlay::update_target_anchor(TargetScreenAnchor::default());
     }
 
     if let Some(r) = fight_report {
@@ -2979,7 +3083,7 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
 
     let desc = TowerModDesc {
         id: c"community.combat_damage".as_ptr(),
-        version: c"1.7.0".as_ptr(),
+        version: c"2.0.0".as_ptr(),
         name: c"弱点侦测 & 伤害统计".as_ptr(),
         author: c"蓝波大人".as_ptr(),
         scope: SCOPE_CLIENT_ONLY,
@@ -3009,7 +3113,7 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
 
     (api_ref.log_message)(
         handle,
-        c"loaded v1.7.0 (brush cache + sparkline + hotkeys/toml + dodge/status-proc/TTK + weak-shift + clipboard history)"
+        c"loaded v2.0.0 (v149/v146/v145/v142 compatible + ornate DPS UI + runtime class portraits + bare world-projected status bars)"
             .as_ptr(),
     );
     TOWER_OK
@@ -3054,6 +3158,7 @@ mod tests {
         PolledPlayer {
             selector,
             name: name.into(),
+            archetype: Some(0),
             level,
             ping_ms,
             hp: None,
@@ -3067,6 +3172,10 @@ mod tests {
         assert_eq!(
             offset_of!(PlayerGameData, gender),
             offset_of!(PlayerGameData, chr_type) + 4 + 34
+        );
+        assert_eq!(
+            offset_of!(PlayerGameData, archetype),
+            offset_of!(PlayerGameData, gender) + 1
         );
         assert_eq!(offset_of!(PlayerGameData, level), 0x68);
         assert_eq!(offset_of!(SessionManagerPlayerEntryBase, steam_id), 0x10);
@@ -3248,62 +3357,28 @@ mod tests {
     }
 
     #[test]
-    fn target_hud_info_weakness_and_balanced_modes() {
-        let radagon = EnemyResistProfile {
-            hp: 13_339,
-            max_hp: 13_339,
-            poise_cur: 80.0,
-            poise_max: 80.0,
-            poise_recover: 0.0,
-            poise_broken: false,
-            damage_cuts: [0.9, 0.65, 0.9, 0.65, 0.8, 1.0, 0.8, 0.2],
-            status_resists: [(999, false), (320, false), (320, false), (550, false), (999, false)],
-            live_resists: None,
+    fn world_to_screen_projects_center_and_offsets_cleanly() {
+        let cam_rh = CamParams {
+            right: [1.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            forward: [0.0, 0.0, 1.0],
+            pos: [0.0, 2.0, 10.0],
+            fov_y_rad: std::f32::consts::FRAC_PI_2,
+            aspect: 16.0 / 9.0,
         };
-        let info = build_target_hud_info("“碎星”拉塔恩".into(), true, &radagon);
-        assert_eq!(info.name, "“碎星”拉塔恩");
-        assert!(!info.weak_is_true_vuln);
-        assert_eq!(info.weak_tags, vec![("火 0%".to_string(), 5)]);
-        assert_eq!(
-            info.resist_tags,
-            vec!["圣 80%", "斩击 35%", "突刺 35%"]
-        );
-        assert_eq!(
-            info.status_vuln,
-            vec![("冻伤".to_string(), 1), ("腐败".to_string(), 2)]
-        );
-        assert_eq!(info.status_immune, vec!["出血", "催眠"]);
+        // Straight ahead (RH -Z) -> screen center (0.5, 0.5)
+        let (nx, ny, rz) = project_world_to_norm_screen(cam_rh, [0.0, 2.0, 0.0], true).unwrap();
+        assert!((nx - 0.5).abs() < 1e-4);
+        assert!((ny - 0.5).abs() < 1e-4);
+        assert!(rz < 0.0);
 
-        let avatar = EnemyResistProfile {
-            hp: 14_200,
-            max_hp: 14_200,
-            poise_cur: 42.4,
-            poise_max: 120.0,
-            poise_recover: 4.2,
-            poise_broken: false,
-            damage_cuts: [0.9, 1.0, 0.8, 0.9, 0.8, 1.4, 0.8, 0.6],
-            status_resists: [(320, true), (280, true), (310, false), (310, false), (999, false)],
-            live_resists: None,
-        };
-        let avatar_info = build_target_hud_info("黄金树化身".into(), true, &avatar);
-        assert!(avatar_info.weak_is_true_vuln);
-        assert_eq!(avatar_info.weak_tags, vec![("火 +40%".to_string(), 5)]);
-        assert_eq!(avatar_info.resist_tags, vec!["圣 40%"]);
+        // Shifted right (+X) and up (+Y) -> nx > 0.5, ny < 0.5
+        let (nx2, ny2, _) = project_world_to_norm_screen(cam_rh, [3.0, 4.0, 0.0], true).unwrap();
+        assert!(nx2 > 0.5);
+        assert!(ny2 < 0.5);
 
-        let balanced = EnemyResistProfile {
-            hp: 8_000,
-            max_hp: 8_000,
-            poise_cur: 0.0,
-            poise_max: 0.0,
-            poise_recover: 0.0,
-            poise_broken: false,
-            damage_cuts: [0.8; 8],
-            status_resists: [(999, false); 5],
-            live_resists: None,
-        };
-        let bal_info = build_target_hud_info("均衡目标".into(), false, &balanced);
-        assert_eq!(bal_info.balanced_text.as_deref(), Some("全属性均衡 (减伤 20%)"));
-        assert_eq!(bal_info.status_immune.len(), 5);
+        // Unlocked behind camera -> None
+        assert!(project_world_to_norm_screen(cam_rh, [0.0, 2.0, 0.0], false).is_none());
     }
 
     #[test]
@@ -3321,9 +3396,8 @@ mod tests {
             poise_max: 120.0,
             poise_recover: 3.5,
             poise_broken: false,
-            damage_cuts: [1.0, 1.1, 0.9, 1.0, 0.9, 0.9, 0.9, 1.2],
             status_resists: [(320, false), (320, false), (320, false), (400, false), (999, false)],
-            live_resists: None,
+            live_resists: Some(([400, 320, 200, 999, 320, 999, 999], [400, 320, 320, 999, 320, 999, 999])),
         };
         let logs = meter.apply_world_poll(LiveWorldPoll {
             world_ok: true,
@@ -3341,6 +3415,9 @@ mod tests {
                 name: "“碎星”拉塔恩".into(),
                 is_locked: false,
                 source_layer: 4,
+                screen_anchor: TargetScreenAnchor::default(),
+                tag_screen_pos: None,
+                cam_diag: None,
                 profile: radahn_profile.clone(),
             }),
             ..Default::default()
@@ -3354,14 +3431,16 @@ mod tests {
             hp_before: 25_000,
         });
 
-        // Combat active without lock-on -> DPS card is visible, target weakness/HP section stays hidden
+        // Combat active without lock-on -> DPS card is visible, target status bars stay hidden
         let unlocked_live = meter.build_hud_snapshot(5_000);
         assert!(unlocked_live.visible);
         assert!(unlocked_live.in_combat);
         assert_eq!(unlocked_live.player_damage, 5_000);
+        assert_eq!(unlocked_live.party_rows.len(), 1);
+        assert_eq!(unlocked_live.party_rows[0].archetype, Some(0));
         assert!(unlocked_live.target.is_none());
 
-        // Lock onto Radahn -> target name, HP and weaknesses appear
+        // Lock onto Radahn -> target status bars appear with ONLY accumulated bleed (120/320)
         let lock_logs = meter.apply_world_poll(LiveWorldPoll {
             world_ok: true,
             fe_ok: true,
@@ -3378,6 +3457,14 @@ mod tests {
                 name: "“碎星”拉塔恩".into(),
                 is_locked: true,
                 source_layer: 1,
+                screen_anchor: TargetScreenAnchor {
+                    valid: true,
+                    selector: 0x1010_0042,
+                    norm_x: 0.5,
+                    norm_y: 0.45,
+                },
+                tag_screen_pos: None,
+                cam_diag: Some("ok".into()),
                 profile: radahn_profile,
             }),
             ..Default::default()
@@ -3387,15 +3474,16 @@ mod tests {
         let live = meter.build_hud_snapshot(6_000);
         assert!(live.visible);
         assert!(live.in_combat);
-        assert_eq!(live.header_label, "第2幕 · Boss");
+        assert_eq!(live.player_count, 1);
         assert_eq!(live.player_damage, 5_000);
         assert_eq!(live.dps, 1_000);
         assert_eq!(live.duration_ms, 5_000);
-        assert!(live.party_rows.is_empty());
-        assert_eq!(
-            live.target.as_ref().map(|t| t.name.as_str()),
-            Some("“碎星”拉塔恩")
-        );
+        assert_eq!(live.party_rows.len(), 1);
+        assert_eq!(live.party_rows[0].share_pct, 100);
+        let gauges = &live.target.as_ref().unwrap().status_gauges;
+        assert_eq!(gauges.len(), 1);
+        assert_eq!(gauges[0].label, "出血");
+        assert_eq!(gauges[0].buildup, 120);
 
         // Unlock mid-combat -> target disappears immediately while DPS stays visible
         meter.apply_world_poll(LiveWorldPoll {
@@ -3426,7 +3514,7 @@ mod tests {
         let post = meter.build_hud_snapshot(12_000);
         assert!(post.visible);
         assert!(!post.in_combat);
-        assert_eq!(post.header_label, "上场结算 · 第2幕 Boss");
+        assert_eq!(post.player_count, 1);
         assert_eq!(post.player_damage, 5_000);
 
         let expired = meter.build_hud_snapshot(16_300);
@@ -3521,7 +3609,7 @@ mod tests {
         });
 
         let hud = host.build_hud_snapshot(11_000);
-        assert_eq!(hud.header_label, "第2幕 · Boss (3人联机)");
+        assert_eq!(hud.player_count, 3);
         assert_eq!(hud.other_enemy_damage, 0);
         assert_eq!(hud.total_enemy_damage, 20_000);
         assert_eq!(hud.dps, 2_000);
@@ -3682,7 +3770,7 @@ mod tests {
     }
 
     #[test]
-    fn poise_and_status_gauges_compute_and_sort_cleanly() {
+    fn poise_and_status_gauges_only_show_accumulated_and_proc_flash() {
         // CSChrResistModule order: [0=毒, 1=腐败, 2=出血, 3=咒死, 4=冻伤, 5=催眠, 6=发狂]
         let rem = [400, 210, 120, 999, 100, 999, 180];
         let max = [400, 310, 320, 999, 500, 999, 300];
@@ -3693,8 +3781,6 @@ mod tests {
             poise_max: 80.0,
             poise_recover: 4.18,
             poise_broken: false,
-            damage_cuts: [1.0; 8],
-            // Primary order: [出血, 冻伤, 腐败, 中毒, 催眠]
             status_resists: [
                 (320, false),
                 (500, false),
@@ -3705,29 +3791,46 @@ mod tests {
             live_resists: Some((rem, max)),
         };
 
-        let hud = build_target_hud_info("测试Boss".into(), true, &profile);
+        let mut prev_b = [0; 7];
+        let mut prev_m = [0; 7];
+        let mut procs = [0; 7];
+        let mut flash = [0; 7];
+
+        let hud = build_target_hud_info(true, &profile, &mut prev_b, &mut prev_m, &mut procs, &mut flash, 1_000);
         assert_eq!(hud.poise_cur_tenths, 424);
         assert_eq!(hud.poise_max_tenths, 800);
         assert_eq!(hud.poise_recover_tenths, 42);
         assert!(!hud.poise_broken);
 
-        // Active ratios: 冻伤 400/500=0.80, 出血 200/320=0.625, 发狂 120/300=0.40, 腐败 100/310=0.323
-        // Idle non-immune: 中毒 0/400; 催眠 (999) & 咒死 (0 buildup) excluded
-        let labels: Vec<(&str, i32, i32)> = hud
+        // STRICT: idle 中毒 (0/400), 催眠 (999), 咒死 (0 buildup) are ALL excluded!
+        let labels: Vec<(&str, i32, i32, u8)> = hud
             .status_gauges
             .iter()
-            .map(|g| (g.label.as_str(), g.buildup, g.max))
+            .map(|g| (g.label.as_str(), g.buildup, g.max, g.procs))
             .collect();
         assert_eq!(
             labels,
             vec![
-                ("冻伤", 400, 500),
-                ("出血", 200, 320),
-                ("发狂", 120, 300),
-                ("腐败", 100, 310),
-                ("中毒", 0, 400),
+                ("冻伤", 400, 500, 0),
+                ("出血", 200, 320, 0),
+                ("发狂", 120, 300, 0),
+                ("腐败", 100, 310, 0),
             ]
         );
+
+        // Bleed procs: rem resets to max (320 -> 500 higher resistance) -> 1.2s flash shows 出血×1
+        let proc_profile = EnemyResistProfile {
+            live_resists: Some(([400, 210, 500, 999, 100, 999, 180], [400, 310, 500, 999, 500, 999, 300])),
+            ..profile.clone()
+        };
+        let hud2 = build_target_hud_info(true, &proc_profile, &mut prev_b, &mut prev_m, &mut procs, &mut flash, 1_500);
+        let bleed2 = hud2.status_gauges.iter().find(|g| g.label == "出血").expect("proc flash");
+        assert_eq!(bleed2.procs, 1);
+        assert!(bleed2.just_procced);
+
+        // After 1.2s flash expires and bleed buildup is still 0 -> bleed bar disappears cleanly!
+        let hud3 = build_target_hud_info(true, &proc_profile, &mut prev_b, &mut prev_m, &mut procs, &mut flash, 3_000);
+        assert!(!hud3.status_gauges.iter().any(|g| g.label == "出血"));
 
         let broken_profile = EnemyResistProfile {
             poise_cur: 0.0,
@@ -3736,7 +3839,7 @@ mod tests {
             poise_broken: true,
             ..profile
         };
-        let broken_hud = build_target_hud_info("失衡Boss".into(), true, &broken_profile);
+        let broken_hud = build_target_hud_info(true, &broken_profile, &mut prev_b, &mut prev_m, &mut procs, &mut flash, 3_100);
         assert!(broken_hud.poise_broken);
         assert_eq!(broken_hud.poise_cur_tenths, 0);
     }
@@ -3804,6 +3907,7 @@ mod tests {
         let make_player = |sel, name: &str, is_local, damage, taken_damage, deaths| PlayerCombatStats {
             selector: sel,
             name: name.into(),
+            archetype: Some(0),
             is_local,
             level: Some(150),
             ping_ms: (!is_local).then_some(40),
@@ -3890,6 +3994,7 @@ mod tests {
         let local = PolledPlayer {
             selector: 1,
             name: "我".into(),
+            archetype: Some(0),
             level: Some(100),
             ping_ms: None,
             hp: Some(1000),
@@ -3899,6 +4004,7 @@ mod tests {
         let mate_alive = |hp, max_hp, is_dead| PolledPlayer {
             selector: 2,
             name: "队友".into(),
+            archetype: Some(6),
             level: Some(100),
             ping_ms: Some(30),
             hp: Some(hp),
@@ -3927,6 +4033,7 @@ mod tests {
         let mate_v1 = PolledPlayer {
             selector: 0x2001,
             name: "老王".into(),
+            archetype: Some(8),
             level: Some(150),
             ping_ms: Some(35),
             hp: Some(1500),
@@ -3940,6 +4047,7 @@ mod tests {
         let mate_v2 = PolledPlayer {
             selector: 0x2099,
             name: "老王".into(),
+            archetype: Some(8),
             level: Some(150),
             ping_ms: Some(42),
             hp: Some(900),
