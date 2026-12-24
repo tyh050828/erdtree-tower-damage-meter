@@ -2,7 +2,7 @@
 
 <img width="258" height="169" alt="PixPin_2026-12-12_17-30-17" src="https://github.com/user-attachments/assets/91a268a8-e6a1-494f-8c1d-cbaa54b79228" />
 
-> **当前版本（v2.0.0）**：双窗口大型重构！右上角「DPS 统计」面板采用艾尔登法环古铜金浮雕衬线 UI（运行时自动读取游戏官方 8 职业头像，含**死瞳 / 愚者**，零 DLL 体积膨胀）；锁敌异常条独立分离为**无背景、无边框的裸浮动条**，通过相机世界坐标投影紧贴锁定敌人旁边，**BOSS 累计了什么异常属性才显示什么条，绝不显示多余空条**。  
+> **当前版本（v2.1.0）**：新增**法环原版风格**（致敬游戏内系统菜单雾面与左上角黄铜端帽细条）+ 支持点击右上角齿轮按钮或 `F11` 在 **法环原版 / 黑金头像 / 经典** 三套 UI 间即时切换；全面改为半透明并与右上角计时卡等宽（`336px`）；圆形径向羽化头像与背景自然融为一体；默认开启锁敌旁**削韧条**与异常积蓄条（仅在掉韧性/有累计时显示）。  
 > **适配版本**：黄金树爬塔 `v149 (3.0.0)` / 兼容 `2.6.1 (v146)` / `2.6.0 (v145)` / `v142`（全 8 职业含死瞳、愚者与自定义职业）｜艾尔登法环本体 `2.6.x / 2.7.0 / 2.7.1 / 2.7.2.0`。
 
 基于 tamikip 的黄金树爬塔（Erdtree Tower）：https://github.com/tamikip/erdtree-tower
@@ -26,9 +26,10 @@
 ### 2. 快捷键与本地配置
 - `F8`：显示 / 隐藏全部浮窗
 - `F9`：切换 DPS 统计面板完整模式 / 紧凑模式
-- `F10`：开启 / 关闭锁敌旁裸异常条
+- `F10`：开启 / 关闭锁敌旁削韧与异常条
+- `F11`（或打开鼠标菜单点击面板右上角齿轮图标）：切换 UI 风格（`法环原版` / `黑金头像` / `经典`）
 - `Ctrl + Shift + C`：一键复制当前/本局战报到剪贴板（含每场历史摘要）
-- 自动在插件目录生成/读取 `combat_damage_meter.toml`，支持自定义 `offset_x`、`offset_y`、`status_offset_x`、`status_offset_y`、`scale`、`opacity`、`compact`、`show_target`、`show_poise_bar`（默认 `false`）。
+- 自动在插件目录生成/读取 `combat_damage_meter.toml`，支持自定义 `ui_style`、`offset_x`、`offset_y`、`status_offset_x`、`status_offset_y`、`scale`、`opacity`、`compact`、`show_target`、`show_poise_bar`（默认 `true`）。
 
 ### 3. 顶部横幅与日志备份记录
 - 每场清房或中途战败时仍保留游戏内顶部横幅汇总与 `PLUGIN[community.combat_damage]` 详细日志。

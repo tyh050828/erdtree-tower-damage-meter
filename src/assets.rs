@@ -221,16 +221,30 @@ pub(crate) fn crop_box_to_bgra_premul(
                 }
             }
             let c = count.max(1);
-            let rv = (r / c).min(255);
-            let gv = (g / c).min(255);
-            let bv = (b / c).min(255);
-            let av = (a / c).min(255);
+            let rv = (r / c).min(255) as f32;
+            let gv = (g / c).min(255) as f32;
+            let bv = (b / c).min(255) as f32;
+            let av = (a / c).min(255) as f32 / 255.0;
+            // 圆形径向羽化遮罩：中心完全清晰，边缘平滑渐隐融入半透明背景
+            let nx = ((dx as f32 + 0.5) / dst_size as f32) - 0.5;
+            let ny = ((dy as f32 + 0.5) / dst_size as f32) - 0.5;
+            let dist = (nx * nx + ny * ny).sqrt();
+            let mask = if dist <= 0.30 {
+                1.0
+            } else if dist >= 0.49 {
+                0.0
+            } else {
+                let t = (dist - 0.30) / (0.49 - 0.30);
+                // Smoothstep falloff (1 -> 0)
+                1.0 - t * t * (3.0 - 2.0 * t)
+            };
+            let eff_a = (av * mask).clamp(0.0, 1.0);
             let di = (dy * dst_size + dx) * 4;
             // BGRA8 premultiplied
-            bgra[di] = ((bv * av + 127) / 255) as u8;
-            bgra[di + 1] = ((gv * av + 127) / 255) as u8;
-            bgra[di + 2] = ((rv * av + 127) / 255) as u8;
-            bgra[di + 3] = av as u8;
+            bgra[di] = (bv * eff_a).round().clamp(0.0, 255.0) as u8;
+            bgra[di + 1] = (gv * eff_a).round().clamp(0.0, 255.0) as u8;
+            bgra[di + 2] = (rv * eff_a).round().clamp(0.0, 255.0) as u8;
+            bgra[di + 3] = (eff_a * 255.0).round().clamp(0.0, 255.0) as u8;
         }
     }
     PortraitImage {
@@ -258,12 +272,16 @@ mod tests {
     }
 
     #[test]
-    fn crop_box_premultiplies_and_swaps_rb() {
-        // 2x2 RGBA: solid (200, 100, 50, 128)
-        let rgba = [200u8, 100, 50, 128].repeat(4);
-        let out = crop_box_to_bgra_premul(&rgba, 2, 2, 0, 0, 2, 2, 1);
-        assert_eq!(out.width, 1);
-        assert_eq!(out.height, 1);
-        assert_eq!(out.bgra_premul, vec![25, 50, 100, 128]);
+    fn crop_box_premultiplies_swaps_rb_and_feathers_corners() {
+        // 4x4 RGBA: solid (200, 100, 50, 128)
+        let rgba = [200u8, 100, 50, 128].repeat(16);
+        let out = crop_box_to_bgra_premul(&rgba, 4, 4, 0, 0, 4, 4, 8);
+        assert_eq!(out.width, 8);
+        assert_eq!(out.height, 8);
+        // Center pixel (3,3) is fully inside feather radius (mask=1.0)
+        let ci = (3 * 8 + 3) * 4;
+        assert_eq!(&out.bgra_premul[ci..ci + 4], &[25, 50, 100, 128]);
+        // Far corner (0,0) is outside circle radius (mask=0.0 -> transparent)
+        assert_eq!(out.bgra_premul[3], 0);
     }
 }

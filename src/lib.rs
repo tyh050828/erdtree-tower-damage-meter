@@ -1876,6 +1876,7 @@ fn read_locked_target_screen_anchor_fast() -> TargetScreenAnchor {
             selector: sel,
             norm_x: nx,
             norm_y: ny,
+            cam_aspect: cam.aspect,
         }
     }))
     .unwrap_or_default()
@@ -2658,6 +2659,7 @@ fn read_live_world() -> LiveWorldPoll {
                 selector: sel,
                 norm_x: nx,
                 norm_y: ny,
+                cam_aspect: cam.aspect,
             },
             diag,
         ))
@@ -3083,7 +3085,7 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
 
     let desc = TowerModDesc {
         id: c"community.combat_damage".as_ptr(),
-        version: c"2.0.0".as_ptr(),
+        version: c"2.1.0".as_ptr(),
         name: c"弱点侦测 & 伤害统计".as_ptr(),
         author: c"蓝波大人".as_ptr(),
         scope: SCOPE_CLIENT_ONLY,
@@ -3113,7 +3115,7 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
 
     (api_ref.log_message)(
         handle,
-        c"loaded v2.0.0 (v149/v146/v145/v142 compatible + ornate DPS UI + runtime class portraits + bare world-projected status bars)"
+        c"loaded v2.1.0 (vanilla/gilded/classic themes + translucent 336px + feathered circular portraits + clickable gear/F11 + default poise bar + letterbox W2S)"
             .as_ptr(),
     );
     TOWER_OK
@@ -3462,6 +3464,7 @@ mod tests {
                     selector: 0x1010_0042,
                     norm_x: 0.5,
                     norm_y: 0.45,
+                    cam_aspect: 16.0 / 9.0,
                 },
                 tag_screen_pos: None,
                 cam_diag: Some("ok".into()),

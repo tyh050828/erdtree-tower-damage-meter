@@ -1,5 +1,5 @@
 //! 零依赖本地配置持久化（`plugins/combat_damage_meter.toml`）。
-//! 支持热键实时切换与跨重启保留用户偏好（显隐、紧凑模式、锁敌异常条、韧性条、偏移、缩放、透明度）。
+//! 支持点击设置图标或热键实时切换 UI 风格（法环原版 / 黑金头像 / 经典）及各项显示偏好。
 
 use std::ffi::OsString;
 use std::fs;
@@ -13,12 +13,57 @@ use windows::Win32::System::LibraryLoader::{
 };
 use windows::core::PCWSTR;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UiStyle {
+    /// 法环原版风格（默认）：四周羽化半透明暗雾底、原版细条黄铜端帽、圆形融合头像
+    Vanilla,
+    /// 黑金头像风格：半透明黑曜石细金框、圆形融合头像、发光渐变占比条
+    Gilded,
+    /// 经典风格：简洁紧凑的双栏总伤/秒伤/承伤卡片
+    Classic,
+}
+
+impl UiStyle {
+    pub(crate) fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "gilded" | "gold" | "new" => Self::Gilded,
+            "classic" | "old" | "legacy" => Self::Classic,
+            _ => Self::Vanilla,
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Vanilla => "vanilla",
+            Self::Gilded => "gilded",
+            Self::Classic => "classic",
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Vanilla => "法环原版",
+            Self::Gilded => "黑金头像",
+            Self::Classic => "经典",
+        }
+    }
+
+    pub(crate) fn next(self) -> Self {
+        match self {
+            Self::Vanilla => Self::Gilded,
+            Self::Gilded => Self::Classic,
+            Self::Classic => Self::Vanilla,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct OverlayConfig {
     pub visible: bool,
     pub compact: bool,
     pub show_target: bool,
     pub show_poise_bar: bool,
+    pub ui_style: UiStyle,
     pub offset_x: i32,
     pub offset_y: i32,
     pub status_offset_x: i32,
@@ -33,10 +78,11 @@ impl Default for OverlayConfig {
             visible: true,
             compact: false,
             show_target: true,
-            show_poise_bar: false,
+            show_poise_bar: true,
+            ui_style: UiStyle::Vanilla,
             offset_x: 0,
             offset_y: 0,
-            status_offset_x: 64,
+            status_offset_x: 52,
             status_offset_y: 0,
             scale: 1.0,
             opacity: 1.0,
@@ -71,7 +117,7 @@ impl OverlayConfig {
                 continue;
             };
             let key = k.trim();
-            let val = v.trim();
+            let val = v.trim().trim_matches('"').trim_matches('\'');
             match key {
                 "visible" => {
                     if let Ok(b) = val.parse::<bool>() {
@@ -92,6 +138,9 @@ impl OverlayConfig {
                     if let Ok(b) = val.parse::<bool>() {
                         cfg.show_poise_bar = b;
                     }
+                }
+                "ui_style" => {
+                    cfg.ui_style = UiStyle::from_str(val);
                 }
                 "offset_x" => {
                     if let Ok(n) = val.parse::<i32>() {
@@ -132,12 +181,15 @@ impl OverlayConfig {
 
     pub(crate) fn to_toml(&self) -> String {
         format!(
-            "# 弱点侦测 & 伤害统计 插件配置 (v2.0)\n\
-             # 热键：F8 显示/隐藏 | F9 紧凑/完整模式 | F10 锁敌异常条 | Ctrl+Shift+C 复制战报\n\
+            "# 弱点侦测 & 伤害统计 插件配置 (v2.1)\n\
+             # ui_style 可选：vanilla（法环原版）| gilded（黑金头像）| classic（经典）\n\
+             # 热键：F8 显示/隐藏 | F9 紧凑/完整 | F10 锁敌削韧/异常条 | F11 切换UI风格 | Ctrl+Shift+C 复制战报\n\
+             # 也可直接打开鼠标（如 Esc 菜单）点击面板右上角齿轮图标切换 UI 风格\n\
              visible = {}\n\
              compact = {}\n\
              show_target = {}\n\
              show_poise_bar = {}\n\
+             ui_style = \"{}\"\n\
              offset_x = {}\n\
              offset_y = {}\n\
              status_offset_x = {}\n\
@@ -148,6 +200,7 @@ impl OverlayConfig {
             self.compact,
             self.show_target,
             self.show_poise_bar,
+            self.ui_style.as_str(),
             self.offset_x,
             self.offset_y,
             self.status_offset_x,
@@ -227,14 +280,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn toml_roundtrip_and_clamp() {
+    fn toml_roundtrip_styles_and_clamp() {
         let raw = r#"
             # comment
             visible = false
             compact = true
             show_target = false
-            show_poise_bar = true
-            show_sparkline = true
+            show_poise_bar = false
+            ui_style = "gilded"
             offset_x = 9999
             offset_y = -40
             status_offset_x = -80
@@ -246,7 +299,8 @@ mod tests {
         assert!(!parsed.visible);
         assert!(parsed.compact);
         assert!(!parsed.show_target);
-        assert!(parsed.show_poise_bar);
+        assert!(!parsed.show_poise_bar);
+        assert_eq!(parsed.ui_style, UiStyle::Gilded);
         assert_eq!(parsed.offset_x, 1600);
         assert_eq!(parsed.offset_y, -40);
         assert_eq!(parsed.status_offset_x, -80);
@@ -257,5 +311,11 @@ mod tests {
         let dumped = parsed.to_toml();
         let reparsed = OverlayConfig::parse_toml(&dumped);
         assert_eq!(parsed, reparsed);
+
+        assert_eq!(UiStyle::Vanilla.next(), UiStyle::Gilded);
+        assert_eq!(UiStyle::Gilded.next(), UiStyle::Classic);
+        assert_eq!(UiStyle::Classic.next(), UiStyle::Vanilla);
+        assert_eq!(UiStyle::from_str("classic"), UiStyle::Classic);
+        assert_eq!(UiStyle::from_str("unknown"), UiStyle::Vanilla);
     }
 }
