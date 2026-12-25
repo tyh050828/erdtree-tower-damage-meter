@@ -18,10 +18,35 @@ use windows::core::PCWSTR;
 pub(crate) enum UiStyle {
     /// 法环原版雾面羽化风格（默认，呼应系统菜单与左上角细条）
     Vanilla,
-    /// 半透明黑金细框 + 圆形羽化职业头像风格
+    /// 半透明黑金细框风格
     Gilded,
     /// 复刻 `v1.6` 简洁紧凑经典风格
     Classic,
+}
+
+/// 削韧与异常积蓄量表的停靠位置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GaugePosition {
+    /// 跟随在锁定敌人身边的无底板裸浮动条（143Hz 平滑插值）
+    Target,
+    /// 停靠在右上角 DPS 面板正下方（旧版经典位置）
+    Panel,
+}
+
+impl GaugePosition {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Target => "target",
+            Self::Panel => "panel",
+        }
+    }
+
+    pub(crate) fn from_str(raw: &str) -> Self {
+        match raw.trim().trim_matches('"').trim_matches('\'').to_ascii_lowercase().as_str() {
+            "panel" | "docked" | "corner" | "old" | "top_right" => Self::Panel,
+            _ => Self::Target,
+        }
+    }
 }
 
 impl UiStyle {
@@ -44,7 +69,7 @@ impl UiStyle {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Vanilla => "法环原版",
-            Self::Gilded => "黑金头像",
+            Self::Gilded => "黑金",
             Self::Classic => "经典",
         }
     }
@@ -69,6 +94,7 @@ pub(crate) struct OverlayConfig {
     pub show_sparkline: bool,
     pub show_ttk: bool,
     pub ui_style: UiStyle,
+    pub gauge_pos: GaugePosition,
     pub offset_x: i32,
     pub offset_y: i32,
     pub status_offset_x: i32,
@@ -89,6 +115,7 @@ impl Default for OverlayConfig {
             show_sparkline: true,
             show_ttk: true,
             ui_style: UiStyle::Vanilla,
+            gauge_pos: GaugePosition::Target,
             offset_x: 0,
             offset_y: 0,
             status_offset_x: 52,
@@ -171,6 +198,7 @@ impl OverlayConfig {
                     }
                 }
                 "ui_style" => cfg.ui_style = UiStyle::from_str(val),
+                "gauge_pos" => cfg.gauge_pos = GaugePosition::from_str(val),
                 "offset_x" => {
                     if let Ok(n) = val.parse::<i32>() {
                         cfg.offset_x = n;
@@ -210,8 +238,9 @@ impl OverlayConfig {
 
     pub(crate) fn to_toml(&self) -> String {
         format!(
-            "# 弱点侦测 & 伤害统计 插件配置 (v2.3)\n\
-             # ui_style 可选：vanilla（法环原版）| gilded（黑金头像）| classic（经典）\n\
+            "# 弱点侦测 & 伤害统计 插件配置 (v2.4)\n\
+             # ui_style 可选：vanilla（法环原版）| gilded（黑金）| classic（经典）\n\
+             # gauge_pos 可选：target（锁敌旁浮动裸条）| panel（停靠右上角 DPS 面板下方）\n\
              # 热键：F8 显示/隐藏 | F9 紧凑/完整 | F10 锁敌削韧/异常条 | F11 切换UI风格 | Ctrl+Shift+C 复制战报\n\
              # 修改本文件后约 1 秒内自动热重载；也可在菜单中点击面板右上角齿轮直接调节或拖拽面板\n\
              visible = {}\n\
@@ -223,6 +252,7 @@ impl OverlayConfig {
              show_sparkline = {}\n\
              show_ttk = {}\n\
              ui_style = \"{}\"\n\
+             gauge_pos = \"{}\"\n\
              offset_x = {}\n\
              offset_y = {}\n\
              status_offset_x = {}\n\
@@ -238,6 +268,7 @@ impl OverlayConfig {
             self.show_sparkline,
             self.show_ttk,
             self.ui_style.as_str(),
+            self.gauge_pos.as_str(),
             self.offset_x,
             self.offset_y,
             self.status_offset_x,
@@ -392,6 +423,7 @@ mod tests {
             show_sparkline = false
             show_ttk = false
             ui_style = "gilded"
+            gauge_pos = "panel"
             offset_x = 9999
             offset_y = -40
             status_offset_x = -80
@@ -409,6 +441,7 @@ mod tests {
         assert!(!parsed.show_sparkline);
         assert!(!parsed.show_ttk);
         assert_eq!(parsed.ui_style, UiStyle::Gilded);
+        assert_eq!(parsed.gauge_pos, GaugePosition::Panel);
         assert_eq!(parsed.offset_x, 1600);
         assert_eq!(parsed.offset_y, -40);
         assert_eq!(parsed.status_offset_x, -80);
@@ -417,9 +450,11 @@ mod tests {
         assert!((parsed.opacity - 0.35).abs() < 0.001);
 
         let dumped = parsed.to_toml();
-        assert!(dumped.contains("(v2.3)"));
+        assert!(dumped.contains("(v2.4)"));
         let reparsed = OverlayConfig::parse_toml(&dumped);
         assert_eq!(parsed, reparsed);
+        assert_eq!(GaugePosition::from_str("panel"), GaugePosition::Panel);
+        assert_eq!(GaugePosition::from_str("unknown"), GaugePosition::Target);
 
         assert_eq!(UiStyle::Vanilla.next(), UiStyle::Gilded);
         assert_eq!(UiStyle::Gilded.next(), UiStyle::Classic);

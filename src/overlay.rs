@@ -2,11 +2,11 @@
 //!
 //! - 窗口 1（`ErdtreeCombatHudOverlay`）：右上角与爬塔原生计时卡同宽（`336*s`）紧贴正下方，
 //!   支持通过右上角齿轮设置菜单或 `F11` 热键即时切换 3 套半透明 UI：
-//!   1. **法环原版 (`vanilla`)**：四周羽化暗橄榄雾面 + 原版选中高亮带 + 黄铜端帽细条 + 圆形融合头像
-//!   2. **黑金头像 (`gilded`)**：半透明黑曜石细金框 + 四角卷花 + 圆形融合头像 + 发光渐变占比条
+//!   1. **法环原版 (`vanilla`)**：四周羽化暗橄榄雾面 + 原版选中高亮带 + 黄铜端帽细条（无头像全宽排版）
+//!   2. **黑金 (`gilded`)**：半透明黑曜石细金框 + 四角卷花 + 发光渐变占比条（无头像全宽排版）
 //!   3. **经典 (`classic`)**：简洁紧凑双栏总伤/秒伤/承伤卡片
-//! - 窗口 2（`ErdtreeStatusBarsOverlay`）：无背景、无边框、无标题的裸浮动削韧（含掉韧残影白条）与异常积蓄条，
-//!   通过事件唤醒 + Windows 高精度定时器（~143Hz）+ 帧间插值与 `SetWindowPos` 零重绘平移。
+//! - 窗口 2（`ErdtreeStatusBarsOverlay`）：削韧（含掉韧残影白条）与异常积蓄条，
+//!   默认在锁敌旁以无背景裸条 143Hz 丝滑跟随；也可在设置浮层一键切回「右上角」停靠在 DPS 面板正下方。
 //! - 窗口 3（`ErdtreeSettingsOverlay`）：仅在菜单鼠标指针可见且点击齿轮后弹出的可交互设置浮层，
 //!   关闭菜单自动隐藏，全程保留 `WS_EX_TRANSPARENT` 零拦截战斗操作。
 
@@ -21,25 +21,23 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
-    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
+    D2D1_FIGURE_END_CLOSED, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
-    D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1Bitmap,
-    ID2D1Brush, ID2D1DCRenderTarget, ID2D1Factory, ID2D1LinearGradientBrush,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
+    D2D1CreateFactory, ID2D1Brush, ID2D1DCRenderTarget, ID2D1Factory, ID2D1LinearGradientBrush,
     ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL,
     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
-    DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
     DWriteCreateFactory, IDWriteFactory, IDWriteFactory5, IDWriteFontCollection,
     IDWriteFontCollection1, IDWriteFontFallback, IDWriteTextFormat, IDWriteTextFormat1,
     IDWriteTextLayout,
@@ -71,8 +69,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, HSTRING, Interface, PCWSTR, w};
 use windows_numerics::Vector2;
 
-use crate::assets::{self, FontPaths, PortraitImage};
-use crate::config::{OverlayConfig, UiStyle};
+use crate::assets::{self, FontPaths};
+use crate::config::{GaugePosition, OverlayConfig, UiStyle};
 use crate::smoother::{
     AnchorPacket, AnchorSmoother, BarAnimator, FramePacer, STATUS_TRACKING_ACTIVE,
     active_viewport_rect, rects_overlap, signal_anchor_event,
@@ -276,20 +274,6 @@ fn ping_color(ms: u32) -> (u8, u8, u8) {
     }
 }
 
-fn archetype_monogram(archetype: Option<u8>) -> &'static str {
-    match archetype {
-        Some(0) => "骑",
-        Some(2) => "勇",
-        Some(3) => "瞳",
-        Some(4) => "星",
-        Some(5) => "预",
-        Some(6) => "密",
-        Some(7) => "影",
-        Some(8) => "愚",
-        _ => "褪",
-    }
-}
-
 fn format_thousands(n: u64) -> String {
     let digits = n.to_string();
     let len = digits.len();
@@ -411,6 +395,7 @@ fn cursor_in_rect(r: (i32, i32, i32, i32)) -> bool {
 enum SettingsAction {
     Close,
     SetStyle(UiStyle),
+    SetGaugePos(GaugePosition),
     ToggleCompact,
     TogglePoise,
     ToggleStatus,
@@ -460,7 +445,6 @@ struct CachedFormats {
     share_pct: IDWriteTextFormat,
     footer_left: IDWriteTextFormat,
     footer_right: IDWriteTextFormat,
-    monogram: IDWriteTextFormat,
     classic_lbl: IDWriteTextFormat,
     classic_lbl_r: IDWriteTextFormat,
     classic_big_l: IDWriteTextFormat,
@@ -545,12 +529,10 @@ struct Renderer {
     settings_surface: Option<CachedSurface>,
     solid_brushes: HashMap<u32, ID2D1SolidColorBrush>,
     bar_brushes: Vec<CachedBarBrush>,
-    portrait_bitmaps: HashMap<u8, ID2D1Bitmap>,
-    portraits_raw: HashMap<u8, PortraitImage>,
 }
 
 impl Renderer {
-    fn new(font_paths: &FontPaths, portraits_raw: HashMap<u8, PortraitImage>) -> windows::core::Result<Self> {
+    fn new(font_paths: &FontPaths) -> windows::core::Result<Self> {
         let d2d: ID2D1Factory =
             unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
         let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
@@ -578,36 +560,7 @@ impl Renderer {
             settings_surface: None,
             solid_brushes: HashMap::with_capacity(48),
             bar_brushes: Vec::with_capacity(16),
-            portrait_bitmaps: HashMap::new(),
-            portraits_raw,
         })
-    }
-
-    fn ensure_portraits_uploaded(&mut self) {
-        if !self.portrait_bitmaps.is_empty() || self.portraits_raw.is_empty() {
-            return;
-        }
-        let props = D2D1_BITMAP_PROPERTIES {
-            pixelFormat: D2D1_PIXEL_FORMAT {
-                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-            },
-            dpiX: 96.0,
-            dpiY: 96.0,
-        };
-        for (&archetype, img) in &self.portraits_raw {
-            let size = D2D_SIZE_U {
-                width: img.width,
-                height: img.height,
-            };
-            let pitch = img.width * 4;
-            if let Ok(bmp) = unsafe {
-                self.dc_rt
-                    .CreateBitmap(size, Some(img.bgra_premul.as_ptr().cast()), pitch, &props)
-            } {
-                self.portrait_bitmaps.insert(archetype, bmp);
-            }
-        }
     }
 
     fn ensure_surface_slot(slot: &mut Option<CachedSurface>, w: i32, h: i32) -> windows::core::Result<HDC> {
@@ -670,7 +623,6 @@ impl Renderer {
             share_pct: self.make_format(false, 11.5 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
             footer_left: self.make_format(false, 11.0 * s, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true)?,
             footer_right: self.make_format(false, 11.0 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
-            monogram: self.make_format(true, 15.5 * s, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false)?,
             classic_lbl: self.make_format(false, 12.0 * s, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false)?,
             classic_lbl_r: self.make_format(false, 12.0 * s, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false)?,
             classic_big_l: self.make_format(false, 19.5 * s, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false)?,
@@ -1052,127 +1004,6 @@ impl Renderer {
         Ok(())
     }
 
-    /// 圆形径向羽化融合职业头像（无硬方块、自然融进半透明背景）。
-    fn draw_feathered_portrait(
-        &mut self,
-        x: f32,
-        y: f32,
-        size: f32,
-        row: &PlayerHudRow,
-        is_vanilla: bool,
-        fmts: &CachedFormats,
-        s: f32,
-    ) -> windows::core::Result<()> {
-        let (bar_dark, bar_bright, accent) = if is_vanilla {
-            vanilla_palette(row.color_idx)
-        } else {
-            gilded_palette(row.color_idx)
-        };
-        let cx = x + size * 0.5;
-        let cy = y + size * 0.5;
-
-        // 极其柔和的底色径向光晕，让头像自然从面板雾面中浮现出来
-        let aura_stops = [
-            D2D1_GRADIENT_STOP {
-                position: 0.0,
-                color: rgba(bar_bright.0, bar_bright.1, bar_bright.2, if is_vanilla { 0.16 } else { 0.24 }),
-            },
-            D2D1_GRADIENT_STOP {
-                position: 0.68,
-                color: rgba(bar_dark.0, bar_dark.1, bar_dark.2, 0.08),
-            },
-            D2D1_GRADIENT_STOP {
-                position: 1.0,
-                color: rgba(bar_dark.0, bar_dark.1, bar_dark.2, 0.0),
-            },
-        ];
-        let aura_col = unsafe {
-            self.dc_rt
-                .CreateGradientStopCollection(&aura_stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?
-        };
-        let aura = unsafe {
-            self.dc_rt.CreateRadialGradientBrush(
-                &D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
-                    center: pt(cx, cy),
-                    gradientOriginOffset: pt(0.0, 0.0),
-                    radiusX: size * 0.60,
-                    radiusY: size * 0.60,
-                },
-                None,
-                &aura_col,
-            )?
-        };
-        unsafe {
-            self.dc_rt.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: pt(cx, cy),
-                    radiusX: size * 0.60,
-                    radiusY: size * 0.60,
-                },
-                &aura,
-            );
-        }
-
-        if row.color_idx == 255 {
-            let flame = self.brush(rgba(168, 158, 138, 0.85))?;
-            let inner = self.brush(rgba(218, 208, 184, 0.78))?;
-            self.draw_diamond(cx, cy, size * 0.26, &flame, false, 1.2 * s)?;
-            self.draw_diamond(cx, cy, size * 0.10, &inner, true, 0.0)?;
-        } else if let Some(bmp) = row
-            .archetype
-            .and_then(|arch| self.portrait_bitmaps.get(&arch))
-            .cloned()
-        {
-            // assets.rs 已将头像烘焙为圆形 smoothstep 径向羽化 BGRA8 预乘 Alpha，直接绘制即可与背景无缝融合！
-            let dst = D2D_RECT_F {
-                left: x - size * 0.05,
-                top: y - size * 0.05,
-                right: x + size * 1.05,
-                bottom: y + size * 1.05,
-            };
-            unsafe {
-                self.dc_rt.DrawBitmap(
-                    &bmp,
-                    Some(&dst),
-                    0.96,
-                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                    None,
-                );
-            }
-        } else {
-            let txt = archetype_monogram(row.archetype);
-            let fg = self.brush(rgba(accent.0, accent.1, accent.2, 0.90))?;
-            let shadow = self.brush(rgba(0, 0, 0, 0.78))?;
-            let (l, _) = self.layout(txt, &fmts.monogram, size, size)?;
-            self.draw_text(&l, x, y, &fg, &shadow, s);
-        }
-
-        // 极细半透明弧环暗示圆形轮廓，不破坏融合感
-        let ring = self.brush(rgba(accent.0, accent.1, accent.2, if is_vanilla { 0.24 } else { 0.36 }))?;
-        unsafe {
-            self.dc_rt.DrawEllipse(
-                &D2D1_ELLIPSE {
-                    point: pt(cx, cy),
-                    radiusX: size * 0.44,
-                    radiusY: size * 0.44,
-                },
-                &ring,
-                (0.75 * s).max(0.6),
-                None,
-            );
-        }
-
-        if row.is_mvp {
-            let star_bg = self.brush(rgba(18, 14, 10, 0.85))?;
-            let star_fg = self.brush(rgba(244, 212, 122, 0.98))?;
-            let sx = cx + size * 0.32;
-            let sy = cy - size * 0.34;
-            self.draw_diamond(sx, sy, 4.6 * s, &star_bg, true, 0.0)?;
-            self.draw_diamond(sx, sy, 3.1 * s, &star_fg, true, 0.0)?;
-        }
-        Ok(())
-    }
-
     /// 进度条（`is_vanilla = true` 为法环原版超细黄铜端帽条；`false` 为黑金发光渐变条）。
     #[allow(clippy::too_many_arguments)]
     fn draw_stat_bar(
@@ -1424,7 +1255,7 @@ impl Renderer {
         } else {
             0.0
         };
-        let row_h = if cfg.compact { 38.0 * s } else { 48.0 * s };
+        let row_h = if cfg.compact { 33.0 * s } else { 42.0 * s };
         let visible_rows = snap.party_rows.len().min(6);
         let footer_h = if cfg.compact { 18.0 * s } else { 21.0 * s };
 
@@ -1469,7 +1300,6 @@ impl Renderer {
                     a: 0.0,
                 }));
             }
-            self.ensure_portraits_uploaded();
 
             let cw = width as f32 - 2.0 * s;
             let ch = card_h;
@@ -1676,8 +1506,7 @@ impl Renderer {
                 }
             }
 
-            // 玩家行（336px 窄版紧贴布局）
-            let portrait_sz = if cfg.compact { 30.0 * s } else { 40.0 * s };
+            // 玩家行（336px 无头像全宽清爽布局）
             let bar_h = if is_vanilla {
                 if cfg.compact { 4.4 * s } else { 5.4 * s }
             } else if cfg.compact {
@@ -1685,10 +1514,9 @@ impl Renderer {
             } else {
                 6.8 * s
             };
-            let col_gap = if cfg.compact { 7.0 * s } else { 10.0 * s };
-            let pct_w = 32.0 * s;
+            let pct_w = 34.0 * s;
             let unit_w = 24.0 * s;
-            let dps_w = if cfg.compact { 56.0 * s } else { 66.0 * s };
+            let dps_w = if cfg.compact { 58.0 * s } else { 68.0 * s };
             let stats_total_w = dps_w + unit_w + pct_w + 6.0 * s;
 
             let max_row_dmg = snap
@@ -1738,13 +1566,10 @@ impl Renderer {
                     }
                 }
 
-                let p_y = ry + (row_h - portrait_sz) * 0.5;
-                self.draw_feathered_portrait(pad_x, p_y, portrait_sz, row, is_vanilla, &fmts, s)?;
-
-                let content_x = pad_x + portrait_sz + col_gap;
-                let content_w = (cw - pad_x - content_x).max(50.0);
-                let text_top = p_y + (if cfg.compact { -1.0 * s } else { 0.5 * s });
-                let text_h = if cfg.compact { 18.0 * s } else { 22.0 * s };
+                let content_x = pad_x;
+                let content_w = inner_w;
+                let text_top = ry + (if cfg.compact { 2.5 * s } else { 4.0 * s });
+                let text_h = if cfg.compact { 17.0 * s } else { 20.0 * s };
 
                 let pct_x = cw - pad_x - pct_w;
                 let unit_x = pct_x - unit_w - 1.5 * s;
@@ -1772,8 +1597,13 @@ impl Renderer {
                 self.draw_text(&l_dps, dps_x, text_top, dps_brush, &text_shadow, s);
 
                 let name_max_w = (content_w - stats_total_w - 2.0 * s).max(36.0);
-                let (l_name, name_w) = self.layout(&row.name, &fmts.name, name_max_w, text_h)?;
-                self.draw_text(&l_name, content_x, text_top + 0.5 * s, &b_ivory, &text_shadow, s);
+                let name_disp = if row.is_mvp {
+                    format!("★ {}", row.name)
+                } else {
+                    row.name.clone()
+                };
+                let (l_name, name_w) = self.layout(&name_disp, &fmts.name, name_max_w, text_h)?;
+                self.draw_text(&l_name, content_x, text_top + 0.5 * s, if row.is_mvp { &b_title } else { &b_ivory }, &text_shadow, s);
 
                 if !cfg.compact && row.color_idx != 255 {
                     let mut mx = content_x + name_w + 5.0 * s;
@@ -1813,7 +1643,7 @@ impl Renderer {
                 }
 
                 let frac = row.damage as f32 / max_row_dmg as f32;
-                let bar_y = p_y + portrait_sz - bar_h - (if is_vanilla { 7.0 * s } else { 5.5 * s });
+                let bar_y = ry + row_h - bar_h - (if cfg.compact { 6.5 * s } else { 8.0 * s });
                 self.draw_stat_bar(content_x, bar_y, content_w, bar_h, frac, row.color_idx, is_vanilla, s)?;
                 ry += row_h;
             }
@@ -2130,8 +1960,9 @@ impl Renderer {
         draw_res.map(|()| gear_local_rect)
     }
 
-    /// 渲染锁定敌人身边的**无 UI 裸浮动削韧条（带白条残影）与异常积蓄条（可选免疫提示单行）**。
-    /// 绝不绘制底板、边框、标题或满/空条：掉韧性显示韧性条，累计异常显示对应异常条。
+    /// 渲染削韧条（带白条残影）与异常积蓄条（可选免疫提示单行）。
+    /// `docked_style = None`：锁敌旁裸浮动条（零背景、零边框、零多余空条）；
+    /// `docked_style = Some(style)`：右上角停靠在 DPS 面板正下方的旧版经典位置，随当前主题换肤。
     #[allow(clippy::too_many_arguments)]
     fn render_status_bars(
         &mut self,
@@ -2139,25 +1970,33 @@ impl Renderer {
         bars: &[(StatusGaugeHud, f32)],
         poise: Option<(u32, u32, u16, bool, f32, f32)>,
         immune_labels: &[&'static str],
+        docked_style: Option<UiStyle>,
         dst_x: i32,
         dst_y: i32,
         bar_w_i32: i32,
         s: f32,
         opacity: f32,
     ) -> windows::core::Result<()> {
-        let pad = (4.0 * s).ceil();
+        let is_docked = docked_style.is_some();
+        let pad_x = match docked_style {
+            Some(UiStyle::Classic) => 13.0 * s,
+            Some(_) => 14.0 * s,
+            None => (4.0 * s).ceil(),
+        };
+        let pad_y = if is_docked { 8.0 * s } else { (4.0 * s).ceil() };
         let row_h = 23.0 * s;
         let row_gap = 5.0 * s;
         let show_imm = !immune_labels.is_empty();
         let imm_h = if show_imm { 15.0 * s } else { 0.0 };
         let total_rows = bars.len() + usize::from(poise.is_some());
         let bmp_w = bar_w_i32;
-        let bmp_h = (pad * 2.0
+        let card_h = (pad_y * 2.0
             + imm_h
             + total_rows as f32 * row_h
             + total_rows.saturating_sub(1) as f32 * row_gap)
             .ceil()
-            .max(12.0) as i32;
+            .max(12.0);
+        let bmp_h = (card_h + if is_docked { 2.0 * s } else { 0.0 }).ceil() as i32;
 
         let fmts = self.get_formats(s)?;
         let mem_dc = Self::ensure_surface_slot(&mut self.status_surface, bmp_w, bmp_h)?;
@@ -2170,17 +2009,95 @@ impl Renderer {
                 self.dc_rt.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
             }
 
+            if let Some(style) = docked_style {
+                let cw = bmp_w as f32 - 2.0 * s;
+                let ch = card_h;
+                match style {
+                    UiStyle::Vanilla => {
+                        let mist_h = self.make_horiz_gradient(
+                            0.0,
+                            cw,
+                            &[
+                                D2D1_GRADIENT_STOP { position: 0.0, color: rgba(16, 15, 11, 0.08) },
+                                D2D1_GRADIENT_STOP { position: 0.09, color: rgba(18, 16, 12, 0.62) },
+                                D2D1_GRADIENT_STOP { position: 0.91, color: rgba(16, 14, 10, 0.64) },
+                                D2D1_GRADIENT_STOP { position: 1.0, color: rgba(14, 13, 10, 0.14) },
+                            ],
+                        )?;
+                        let div = self.make_horiz_gradient(
+                            pad_x,
+                            cw - pad_x,
+                            &[
+                                D2D1_GRADIENT_STOP { position: 0.0, color: rgba(194, 180, 142, 0.0) },
+                                D2D1_GRADIENT_STOP { position: 0.2, color: rgba(194, 180, 142, 0.36) },
+                                D2D1_GRADIENT_STOP { position: 0.8, color: rgba(194, 180, 142, 0.32) },
+                                D2D1_GRADIENT_STOP { position: 1.0, color: rgba(194, 180, 142, 0.0) },
+                            ],
+                        )?;
+                        unsafe {
+                            self.dc_rt.FillRectangle(&D2D_RECT_F { left: 0.0, top: 0.0, right: cw, bottom: ch }, &mist_h);
+                            self.dc_rt.DrawLine(pt(pad_x, 0.8 * s), pt(cw - pad_x, 0.8 * s), &div, (0.8 * s).max(0.65), None);
+                        }
+                    }
+                    UiStyle::Gilded => {
+                        let bg = self.make_vert_gradient(
+                            0.0,
+                            ch,
+                            &[
+                                D2D1_GRADIENT_STOP { position: 0.0, color: rgba(20, 16, 11, 0.62) },
+                                D2D1_GRADIENT_STOP { position: 1.0, color: rgba(10, 8, 6, 0.68) },
+                            ],
+                        )?;
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F { left: 1.0 * s, top: 1.0 * s, right: cw - 1.0 * s, bottom: ch - 1.0 * s },
+                            radiusX: 2.5 * s,
+                            radiusY: 2.5 * s,
+                        };
+                        let bd = self.brush(rgba(168, 138, 82, 0.58))?;
+                        unsafe {
+                            self.dc_rt.FillRoundedRectangle(&rr, &bg);
+                            self.dc_rt.DrawRoundedRectangle(&rr, &bd, (0.95 * s).max(0.75), None);
+                        }
+                    }
+                    UiStyle::Classic => {
+                        let bg = self.make_vert_gradient(
+                            0.0,
+                            ch,
+                            &[
+                                D2D1_GRADIENT_STOP { position: 0.0, color: rgba(16, 13, 10, 0.56) },
+                                D2D1_GRADIENT_STOP { position: 1.0, color: rgba(8, 7, 6, 0.64) },
+                            ],
+                        )?;
+                        let rr = D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F { left: 0.5, top: 0.5, right: cw, bottom: ch },
+                            radiusX: 3.5 * s,
+                            radiusY: 3.5 * s,
+                        };
+                        let bd = self.brush(rgba(186, 152, 88, 0.48))?;
+                        let acc = self.brush(rgba(222, 182, 96, 0.72))?;
+                        unsafe {
+                            self.dc_rt.FillRoundedRectangle(&rr, &bg);
+                            self.dc_rt.DrawRoundedRectangle(&rr, &bd, 0.9 * s, None);
+                            self.dc_rt.FillRectangle(
+                                &D2D_RECT_F { left: 0.5, top: 2.0 * s, right: 2.8 * s, bottom: ch - 2.0 * s },
+                                &acc,
+                            );
+                        }
+                    }
+                }
+            }
+
             let outline = self.brush(rgba(0, 0, 0, 0.86))?;
             let track_bg = self.brush(rgba(8, 6, 5, 0.72))?;
-            let inner_w = (bmp_w as f32) - pad * 2.0;
+            let inner_w = (bmp_w as f32) - pad_x * 2.0;
             let bar_h = (5.0 * s).max(3.6);
-            let mut cy = pad;
+            let mut cy = pad_y;
 
             if show_imm {
                 let imm_txt = format!("免疫 · {}", immune_labels.join("/"));
                 let imm_brush = self.brush(rgba(198, 186, 158, 0.86))?;
                 let (l_imm, _) = self.layout(&imm_txt, &fmts.meta, inner_w, 13.0 * s)?;
-                self.draw_outlined_text(&l_imm, pad + 1.0 * s, cy, &imm_brush, &outline, s);
+                self.draw_outlined_text(&l_imm, pad_x + 1.0 * s, cy, &imm_brush, &outline, s);
                 cy += imm_h;
             }
 
@@ -2199,7 +2116,7 @@ impl Renderer {
                     format!("{}/{}", (cur_t + 5) / 10, ((max_t + 5) / 10).max(1))
                 };
                 self.draw_bare_bar_row(
-                    pad,
+                    pad_x,
                     cy,
                     inner_w,
                     bar_h,
@@ -2232,7 +2149,7 @@ impl Renderer {
                     format!("{}/{}", g.buildup, g.max)
                 };
                 self.draw_bare_bar_row(
-                    pad,
+                    pad_x,
                     cy,
                     inner_w,
                     bar_h,
@@ -2364,7 +2281,9 @@ impl Renderer {
         let btn_h = 22.0 * s;
         let total_h = pad_y
             + head_h
-            + 6.0 * s
+            + 7.0 * s
+            + style_h
+            + 5.0 * s
             + style_h
             + 7.0 * s
             + 6.0 * row_h
@@ -2483,6 +2402,38 @@ impl Renderer {
                 }
                 let (ll, lw) = self.layout(lbl, &fmts.meta, pill_w, style_h)?;
                 self.draw_text(&ll, px + (pill_w - lw) * 0.5, cy, if active || hov { &b_gold } else { &b_ivory }, &shadow, s);
+                hitboxes.push(SettingsHitbox { rect, action });
+            }
+            cy += style_h + 5.0 * s;
+
+            // 量表位置切换：锁敌旁（裸浮动条） / 右上角（旧版停靠位置）
+            let (l_gp, _) = self.layout("量表位置", &fmts.meta, 62.0 * s, style_h)?;
+            self.draw_text(&l_gp, pad_x, cy, &b_muted, &shadow, s);
+            let gp_area_x = pad_x + 60.0 * s;
+            let gp_pill_w = (inner_w - 60.0 * s - gap) * 0.5;
+            for (i, (gp, lbl)) in [
+                (GaugePosition::Target, "锁敌旁"),
+                (GaugePosition::Panel, "右上角"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let px = gp_area_x + i as f32 * (gp_pill_w + gap);
+                let rect = (px, cy, gp_pill_w, style_h);
+                let action = SettingsAction::SetGaugePos(gp);
+                let active = cfg.gauge_pos == gp;
+                let hov = hovered == Some(action);
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F { left: rect.0, top: rect.1, right: rect.0 + rect.2, bottom: rect.1 + rect.3 },
+                    radiusX: 2.0 * s,
+                    radiusY: 2.0 * s,
+                };
+                unsafe {
+                    self.dc_rt.FillRoundedRectangle(&rr, if hov { &b_hov_bg } else if active { &b_on_bg } else { &b_off_bg });
+                    self.dc_rt.DrawRoundedRectangle(&rr, if hov { &b_hov_bd } else if active { &b_on_bd } else { &b_off_bd }, 0.85 * s, None);
+                }
+                let (ll, lw) = self.layout(lbl, &fmts.meta, gp_pill_w, style_h)?;
+                self.draw_text(&ll, px + (gp_pill_w - lw) * 0.5, cy, if active || hov { &b_gold } else { &b_ivory }, &shadow, s);
                 hitboxes.push(SettingsHitbox { rect, action });
             }
             cy += style_h + 7.0 * s;
@@ -2672,20 +2623,18 @@ fn run_loop() {
 
     let scene_assets = assets::find_scene_assets_dir();
     let font_paths = assets::load_font_paths(scene_assets.as_deref());
-    let portraits_raw = assets::load_class_portraits(scene_assets.as_deref());
     crate::emit_log(format!(
-        "assets scene_dir={} portraits={} title_font={} body_font={}",
+        "assets scene_dir={} title_font={} body_font={}",
         scene_assets.as_deref().and_then(Path::to_str).unwrap_or("-"),
-        portraits_raw.len(),
         font_paths.title_serif.is_some(),
         font_paths.body_serif.is_some()
     ));
 
     let pacer = FramePacer::new();
-    let mut renderer = match Renderer::new(&font_paths, portraits_raw) {
+    let mut renderer = match Renderer::new(&font_paths) {
         Ok(r) => {
             crate::emit_log(format!(
-                "overlay_init ok (tri-window v2.3 hires={})",
+                "overlay_init ok (tri-window v2.4 hires={})",
                 pacer.is_high_res()
             ));
             r
@@ -2791,6 +2740,7 @@ fn run_loop() {
     let mut last_status_bars: Vec<StatusGaugeHud> = Vec::new();
     let mut last_status_poise: Option<(u32, u32, u16, bool)> = None;
     let mut last_status_imm: Vec<&'static str> = Vec::new();
+    let mut last_status_docked: Option<UiStyle> = None;
     let mut last_status_geom: Option<(i32, i32, i32, u8, i32)> = None;
     let mut status_shown = false;
     let mut status_flipped_left = false;
@@ -2923,6 +2873,13 @@ fn run_loop() {
                             SettingsAction::Close => settings_open = false,
                             SettingsAction::SetStyle(st) => {
                                 cfg = crate::config::mutate(|c| c.ui_style = st);
+                            }
+                            SettingsAction::SetGaugePos(gp) => {
+                                cfg = crate::config::mutate(|c| c.gauge_pos = gp);
+                                crate::emit_notice_short(match gp {
+                                    GaugePosition::Target => "量表位置：锁敌旁",
+                                    GaugePosition::Panel => "量表位置：右上角面板下方",
+                                });
                             }
                             SettingsAction::ToggleCompact => {
                                 cfg = crate::config::mutate(|c| c.compact = !c.compact);
@@ -3115,10 +3072,12 @@ fn run_loop() {
             Vec::new()
         };
 
+        let is_docked = cfg.gauge_pos == GaugePosition::Panel;
+        let docked_style = is_docked.then_some(cfg.ui_style);
         let should_show_status = !status_hwnd.0.is_null()
-            && anchor.valid
+            && (is_docked || anchor.valid)
             && (!active_bars.is_empty() || poise_bar.is_some() || !immune_labels.is_empty());
-        STATUS_TRACKING_ACTIVE.store(should_show_status, Ordering::Relaxed);
+        STATUS_TRACKING_ACTIVE.store(should_show_status && !is_docked, Ordering::Relaxed);
 
         if !should_show_status {
             if status_shown && !status_hwnd.0.is_null() {
@@ -3129,7 +3088,8 @@ fn run_loop() {
                 bar_anim.reset();
             }
         } else {
-            let dt_anim = bar_anim.prepare_target(anchor.selector, now);
+            let track_sel = if is_docked { 0 } else { anchor.selector };
+            let dt_anim = bar_anim.prepare_target(track_sel, now);
             let poise_anim = poise_bar.map(|(cur_t, max_t, rec_t, broken)| {
                 let target_frac = if broken {
                     1.0
@@ -3155,55 +3115,67 @@ fn run_loop() {
             let anim_bars_sig: Vec<(u8, f32)> = animated_bars.iter().map(|(g, df)| (g.kind, *df)).collect();
             let anim_changed = bar_anim.animation_changed(anim_poise_sig, &anim_bars_sig);
 
-            let bar_w = (146.0 * s).round() as i32;
-            let est_rows = active_bars.len() + usize::from(poise_bar.is_some());
-            let imm_est = if immune_labels.is_empty() { 0.0 } else { 15.0 };
-            let est_h = ((8.0 + imm_est + est_rows as f32 * 28.0) * s).ceil() as i32;
-
-            let (vp_x, vp_y, vp_w, vp_h) = active_viewport_rect(client_w, client_h, anchor.cam_aspect);
-            let raw_target_x = vp_x + anchor.norm_x.clamp(-0.1, 1.1) * vp_w;
-            let raw_target_y = vp_y + anchor.norm_y.clamp(-0.1, 1.1) * vp_h;
-            let prev_sel = smoother.selector;
-            let (sm_x, sm_y) = smoother.step(&anchor_pkt, raw_target_x, raw_target_y, s, now);
-            if prev_sel != anchor.selector {
-                status_flipped_left = false;
-            }
-
-            let right_x = origin.x + (sm_x + cfg.status_offset_x as f32 * s).round() as i32;
-            let mut st_y =
-                origin.y + (sm_y - est_h as f32 * 0.5 + cfg.status_offset_y as f32 * s).round() as i32;
-
-            let min_x = origin.x + (14.0 * s).round() as i32;
-            let max_x = origin.x + client_w - bar_w - (14.0 * s).round() as i32;
-            let min_y = origin.y + (14.0 * s).round() as i32;
-            let max_y = origin.y + client_h - est_h - (14.0 * s).round() as i32;
-
-            let flip_pad = (24.0 * s).round() as i32;
-            let dps_active_for_flip = show_dps || dps_shown;
-            let want_flip = if status_flipped_left {
-                right_x > max_x - flip_pad
-                    || (dps_active_for_flip
-                        && rects_overlap(
-                            (right_x - flip_pad, st_y, bar_w + flip_pad * 2, est_h),
-                            dps_rect,
-                        ))
+            let (st_x, st_y, bar_w) = if is_docked {
+                let actual_dps_h = dps_screen_rect.map_or(dps_est_h, |r| r.3);
+                let dy = if show_dps || dps_shown {
+                    dps_y + actual_dps_h + (5.0 * s).round() as i32
+                } else {
+                    dps_y
+                };
+                (dps_x, dy, dps_card_w)
             } else {
-                right_x > max_x
-                    || (dps_active_for_flip && rects_overlap((right_x, st_y, bar_w, est_h), dps_rect))
-            };
-            status_flipped_left = want_flip;
+                let bar_w = (146.0 * s).round() as i32;
+                let est_rows = active_bars.len() + usize::from(poise_bar.is_some());
+                let imm_est = if immune_labels.is_empty() { 0.0 } else { 15.0 };
+                let est_h = ((8.0 + imm_est + est_rows as f32 * 28.0) * s).ceil() as i32;
 
-            let mut st_x = if want_flip {
-                origin.x + (sm_x - cfg.status_offset_x.abs() as f32 * s).round() as i32 - bar_w
-            } else {
-                right_x
+                let (vp_x, vp_y, vp_w, vp_h) = active_viewport_rect(client_w, client_h, anchor.cam_aspect);
+                let raw_target_x = vp_x + anchor.norm_x.clamp(-0.1, 1.1) * vp_w;
+                let raw_target_y = vp_y + anchor.norm_y.clamp(-0.1, 1.1) * vp_h;
+                let prev_sel = smoother.selector;
+                let (sm_x, sm_y) = smoother.step(&anchor_pkt, raw_target_x, raw_target_y, s, now);
+                if prev_sel != anchor.selector {
+                    status_flipped_left = false;
+                }
+
+                let right_x = origin.x + (sm_x + cfg.status_offset_x as f32 * s).round() as i32;
+                let mut st_y =
+                    origin.y + (sm_y - est_h as f32 * 0.5 + cfg.status_offset_y as f32 * s).round() as i32;
+
+                let min_x = origin.x + (14.0 * s).round() as i32;
+                let max_x = origin.x + client_w - bar_w - (14.0 * s).round() as i32;
+                let min_y = origin.y + (14.0 * s).round() as i32;
+                let max_y = origin.y + client_h - est_h - (14.0 * s).round() as i32;
+
+                let flip_pad = (24.0 * s).round() as i32;
+                let dps_active_for_flip = show_dps || dps_shown;
+                let want_flip = if status_flipped_left {
+                    right_x > max_x - flip_pad
+                        || (dps_active_for_flip
+                            && rects_overlap(
+                                (right_x - flip_pad, st_y, bar_w + flip_pad * 2, est_h),
+                                dps_rect,
+                            ))
+                } else {
+                    right_x > max_x
+                        || (dps_active_for_flip && rects_overlap((right_x, st_y, bar_w, est_h), dps_rect))
+                };
+                status_flipped_left = want_flip;
+
+                let mut st_x = if want_flip {
+                    origin.x + (sm_x - cfg.status_offset_x.abs() as f32 * s).round() as i32 - bar_w
+                } else {
+                    right_x
+                };
+                st_x = st_x.clamp(min_x, max_x.max(min_x));
+                st_y = st_y.clamp(min_y, max_y.max(min_y));
+                (st_x, st_y, bar_w)
             };
-            st_x = st_x.clamp(min_x, max_x.max(min_x));
-            st_y = st_y.clamp(min_y, max_y.max(min_y));
 
             let status_geom = (st_x, st_y, bar_w, alpha_u8, scale_key);
-            let status_style_changed = last_status_geom
-                .is_none_or(|(_, _, w, a, sk)| (w, a, sk) != (bar_w, alpha_u8, scale_key));
+            let status_style_changed = last_status_docked != docked_style
+                || last_status_geom
+                    .is_none_or(|(_, _, w, a, sk)| (w, a, sk) != (bar_w, alpha_u8, scale_key));
             let status_content_changed = last_status_bars != active_bars
                 || last_status_poise != poise_bar
                 || last_status_imm != immune_labels
@@ -3214,6 +3186,7 @@ fn run_loop() {
                     &animated_bars,
                     poise_anim,
                     &immune_labels,
+                    docked_style,
                     st_x,
                     st_y,
                     bar_w,
@@ -3228,6 +3201,7 @@ fn run_loop() {
                         last_status_bars = active_bars;
                         last_status_poise = poise_bar;
                         last_status_imm = immune_labels;
+                        last_status_docked = docked_style;
                         last_status_geom = Some(status_geom);
                     }
                     Err(e) => {
@@ -3342,9 +3316,17 @@ fn run_loop() {
         } else {
             let sp_w = (268.0 * s).round() as i32;
             let actual_dps_h = dps_screen_rect.map_or(dps_est_h, |r| r.3);
+            let docked_extra_h = if is_docked && status_shown {
+                renderer
+                    .status_surface
+                    .as_ref()
+                    .map_or(0, |sf| sf.h + (5.0 * s).round() as i32)
+            } else {
+                0
+            };
             let mut sp_x = dps_x + dps_card_w - sp_w;
-            let mut sp_y = dps_y + actual_dps_h + (6.0 * s).round() as i32;
-            let sp_est_h = (280.0 * s).round() as i32;
+            let mut sp_y = dps_y + actual_dps_h + docked_extra_h + (6.0 * s).round() as i32;
+            let sp_est_h = (310.0 * s).round() as i32;
             if sp_y + sp_est_h > origin.y + client_h - 10 {
                 sp_y = (dps_y - sp_est_h - (6.0 * s).round() as i32).max(origin.y + 10);
             }
@@ -3372,9 +3354,9 @@ fn run_loop() {
             }
         }
 
-        if status_shown {
+        if status_shown && !is_docked {
             pacer.wait_ms(7, true);
-        } else if settings_shown {
+        } else if status_shown || settings_shown {
             pacer.wait_ms(16, false);
         } else {
             pacer.wait_ms(if dps_shown { 33 } else { 80 }, false);
