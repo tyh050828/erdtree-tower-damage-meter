@@ -5,6 +5,7 @@
 mod assets;
 mod config;
 mod overlay;
+mod smoother;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{CString, c_char, c_void};
@@ -1069,6 +1070,9 @@ struct MeterState {
     cached_local_player: Option<PolledPlayer>,
     cached_teammates: Vec<PolledPlayer>,
     cached_target: Option<TargetHudInfo>,
+    cached_boss_sel: Option<u32>,
+    cached_boss_hp: i32,
+    cached_boss_max_hp: i32,
     status_track_selector: Option<u32>,
     prev_status_buildup: [i32; 7],
     prev_status_max: [i32; 7],
@@ -1097,6 +1101,9 @@ impl Default for MeterState {
             cached_local_player: None,
             cached_teammates: Vec::new(),
             cached_target: None,
+            cached_boss_sel: None,
+            cached_boss_hp: 0,
+            cached_boss_max_hp: 0,
             status_track_selector: None,
             prev_status_buildup: [0; 7],
             prev_status_max: [0; 7],
@@ -1308,6 +1315,9 @@ impl MeterState {
             return None;
         }
         let mut session = self.active.take()?;
+        self.cached_boss_sel = None;
+        self.cached_boss_hp = 0;
+        self.cached_boss_max_hp = 0;
         if session.cleared {
             let (rep, sum) = self.finalize_session(session, ctx.uptime_ms);
             self.last_finished = Some(sum);
@@ -1366,10 +1376,25 @@ impl MeterState {
             if s.start_ms.is_none() && s.total_all_damage() > 0 && self.last_uptime_ms > 0 {
                 s.start_ms = Some(self.last_uptime_ms);
             }
+            // Refresh tracked boss HP even if the player momentarily unlocks during combat
+            if let Some(bsel) = self.cached_boss_sel
+                && let Some(sample) = poll.enemy_samples.iter().find(|e| e.selector == bsel)
+            {
+                self.cached_boss_hp = sample.hp.max(0);
+            }
         }
 
         if let Some(res) = poll.target.filter(|t| t.is_locked) {
             self.last_none_sig = None;
+            if self.active.is_some()
+                && res.profile.max_hp > 0
+                && (self.cached_boss_sel == Some(res.selector)
+                    || res.profile.max_hp >= self.cached_boss_max_hp)
+            {
+                self.cached_boss_sel = Some(res.selector);
+                self.cached_boss_hp = res.profile.hp.max(0);
+                self.cached_boss_max_hp = res.profile.max_hp;
+            }
             if self.status_track_selector != Some(res.selector) {
                 self.status_track_selector = Some(res.selector);
                 self.prev_status_buildup = [0; 7];
@@ -1470,6 +1495,13 @@ impl MeterState {
             let new_max_hit_highlight = s
                 .new_max_hit_at_ms
                 .is_some_and(|ts| uptime_ms.saturating_sub(ts) < MAX_HIT_HIGHLIGHT_MS);
+            let recent_dps = if coop { active_dps } else { s.recent_dps(now) };
+            let ttk_rate = if recent_dps >= 10 { recent_dps } else { active_dps };
+            let ttk_secs = (!s.cleared && self.cached_boss_hp > 0 && ttk_rate >= 10).then(|| {
+                (self.cached_boss_hp as f64 / ttk_rate as f64)
+                    .round()
+                    .clamp(1.0, 5999.0) as u32
+            });
             return HudSnapshot {
                 visible: true,
                 in_combat: !s.cleared,
@@ -1478,6 +1510,12 @@ impl MeterState {
                 total_enemy_damage: total_all,
                 other_enemy_damage: s.total_other_damage(),
                 dps: active_dps,
+                recent_dps,
+                peak_dps: s.peak_dps,
+                dps_history: s.dps_history.clone(),
+                boss_hp: self.cached_boss_hp,
+                boss_max_hp: self.cached_boss_max_hp,
+                ttk_secs,
                 max_hit: s.max_player_hit.max(0) as u64,
                 new_max_hit_highlight,
                 dodges: s.dodges,
@@ -1506,6 +1544,12 @@ impl MeterState {
                 total_enemy_damage: last.total_enemy_damage,
                 other_enemy_damage: last.other_enemy_damage,
                 dps: last.dps,
+                recent_dps: 0,
+                peak_dps: 0,
+                dps_history: Vec::new(),
+                boss_hp: 0,
+                boss_max_hp: 0,
+                ttk_secs: None,
                 max_hit: last.max_hit,
                 new_max_hit_highlight: false,
                 dodges: last.dodges,
@@ -1565,6 +1609,7 @@ fn build_target_hud_info(
         flash_until,
         now_ms,
     );
+    let immune_labels = collect_immune_labels(profile);
 
     TargetHudInfo {
         is_locked,
@@ -1573,7 +1618,31 @@ fn build_target_hud_info(
         poise_recover_tenths,
         poise_broken,
         status_gauges,
+        immune_labels,
     }
+}
+
+fn collect_immune_labels(profile: &EnemyResistProfile) -> Vec<&'static str> {
+    // status_resists order: [0=出血, 1=冻伤, 2=腐败, 3=中毒, 4=催眠]
+    // live_resists order:   [0=毒, 1=腐败, 2=出血, 3=咒死, 4=冻伤, 5=催眠, 6=发狂]
+    const ITEMS: [(&str, usize, usize); 5] = [
+        ("出血", 0, 2),
+        ("冻伤", 1, 4),
+        ("腐败", 2, 1),
+        ("中毒", 3, 0),
+        ("催眠", 4, 5),
+    ];
+    let mut out = Vec::new();
+    for &(label, sr_idx, live_idx) in &ITEMS {
+        let sp_immune = profile.status_resists[sr_idx].1;
+        let mod_immune = profile
+            .live_resists
+            .is_some_and(|(_, max)| max[live_idx] >= 99_999);
+        if sp_immune || mod_immune {
+            out.push(label);
+        }
+    }
+    out
 }
 
 /// 严格按「BOSS 累计了什么异常属性，就只显示什么属性」构建异常积蓄条（外加 1.2s 触发瞬间闪回确认）。
@@ -2434,8 +2503,9 @@ fn read_live_world() -> LiveWorldPoll {
     }
 
     // Collect enemy HP + last_hit_by snapshots (+ Guest 3-4p fallback attribution)
+    // Pruned scan: always track bosses and locked target; filter distant world spawns before hashing/alloc.
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        let mut seen_enemies = HashSet::new();
+        let mut seen_enemies: Vec<u32> = Vec::with_capacity(24);
         let make_sample = |chr: &ChrIns| -> EnemySample {
             let last_hit_by = chr.last_hit_by.selector.0;
             let fallback_attacker = if last_hit_by == u32::MAX && !teammate_positions.is_empty() {
@@ -2465,25 +2535,41 @@ fn read_live_world() -> LiveWorldPoll {
                 if !ally_selectors.contains(&sel)
                     && chr.npc_param_id > 0
                     && chr.modules.data.max_hp > 1
-                    && seen_enemies.insert(sel)
+                    && !seen_enemies.contains(&sel)
                 {
+                    seen_enemies.push(sel);
                     poll.enemy_samples.push(make_sample(chr));
                 }
             }
         }
+        let locked_sel_raw = player.locked_on_enemy.selector.0;
+        if player.chr_ins.is_locked_on
+            && !player.locked_on_enemy.is_empty()
+            && !ally_selectors.contains(&locked_sel_raw)
+            && !seen_enemies.contains(&locked_sel_raw)
+            && let Some(chr) = lookup_chr_by_handle(world, &player.locked_on_enemy)
+            && chr.npc_param_id > 0
+            && chr.modules.data.max_hp > 1
+        {
+            seen_enemies.push(locked_sel_raw);
+            poll.enemy_samples.push(make_sample(chr));
+        }
         for chr in world.chr_sets.iter().flatten().flat_map(|s| s.characters()) {
+            // Cheapest checks first to skip ~1400 dormant/distant actors quickly
+            if chr.team_type == 0 || chr.npc_param_id <= 0 || chr.npc_id == 1000 {
+                continue;
+            }
+            if chr.field_ins_handle.is_empty() || dist_sq_havok(chr, player_pos) > 3_600.0 {
+                continue;
+            }
             let sel = chr.field_ins_handle.selector.0;
-            if chr.field_ins_handle.is_empty()
-                || ally_selectors.contains(&sel)
-                || chr.npc_id == 1000
-                || chr.npc_param_id <= 0
+            if ally_selectors.contains(&sel)
                 || chr.modules.data.max_hp <= 1
-                || chr.team_type == 0
-                || dist_sq_havok(chr, player_pos) > 22_500.0
-                || !seen_enemies.insert(sel)
+                || seen_enemies.contains(&sel)
             {
                 continue;
             }
+            seen_enemies.push(sel);
             poll.enemy_samples.push(make_sample(chr));
         }
     }));
@@ -3085,7 +3171,7 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
 
     let desc = TowerModDesc {
         id: c"community.combat_damage".as_ptr(),
-        version: c"2.2.0".as_ptr(),
+        version: c"2.3.0".as_ptr(),
         name: c"弱点侦测 & 伤害统计".as_ptr(),
         author: c"蓝波大人".as_ptr(),
         scope: SCOPE_CLIENT_ONLY,
@@ -3115,7 +3201,7 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
 
     (api_ref.log_message)(
         handle,
-        c"loaded v2.2.0 (smooth high-res status bar interpolation + v152 compat + vanilla/gilded/classic themes)"
+        c"loaded v2.3.0 (settings popover + drag + TOML hot-reload + poise trail + sparkline/TTK + pruned scan + v152 compat)"
             .as_ptr(),
     );
     TOWER_OK

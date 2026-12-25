@@ -2,7 +2,7 @@
 
 <img width="258" height="169" alt="PixPin_2026-12-12_17-30-17" src="https://github.com/user-attachments/assets/91a268a8-e6a1-494f-8c1d-cbaa54b79228" />
 
-> **当前版本（v2.2.0）**：锁敌旁削韧与异常条升级为**事件唤醒 + 高精度定时器（~143Hz）+ 帧间插值**与 `SetWindowPos` 零重绘平移，彻底消除跟随顿挫与卡顿；完整适配 **黄金树爬塔 `v152 (3.0.0)`**；保留 **法环原版 / 黑金头像 / 经典** 三套可切换半透明 UI（`336px` 严丝对齐、圆形羽化头像、齿轮点击 / `F11` 切换）。  
+> **当前版本（v2.3.0）**：新增**可点击齿轮设置浮层**（切换风格、缩放/透明度步进、削韧/异常/免疫/曲线/TTK 独立开关、重置位置、复制战报）+ **齿轮悬停高亮** + **菜单内拖拽主面板** + **TOML 自动热重载**；锁敌削韧条新增**掉韧残影白条**、异常条新增上升缓动；重新接通 **DPS 曲线 / 击杀预估 TTK** 并优化大场景敌人扫描开销。  
 > **适配版本**：黄金树爬塔 `v152 (3.0.0)` / 兼容 `v151` / `v149` / `2.6.1 (v146)` / `2.6.0 (v145)` / `v142`（全 8 职业含死瞳、愚者与自定义职业）｜艾尔登法环本体 `2.6.x / 2.7.0 / 2.7.1 / 2.7.2.0`。
 
 基于 tamikip 的黄金树爬塔（Erdtree Tower）：https://github.com/tamikip/erdtree-tower
@@ -27,9 +27,10 @@
 - `F8`：显示 / 隐藏全部浮窗
 - `F9`：切换 DPS 统计面板完整模式 / 紧凑模式
 - `F10`：开启 / 关闭锁敌旁削韧与异常条
-- `F11`（或打开鼠标菜单点击面板右上角齿轮图标）：切换 UI 风格（`法环原版` / `黑金头像` / `经典`）
+- `F11`：快速循环切换 UI 风格（`法环原版` / `黑金头像` / `经典`）
+- 打开鼠标菜单（如 `Esc`）点击面板右上角**齿轮图标**：弹出完整设置浮层，可开关各模块、调整缩放/透明度、重置位置、复制战报，并在设置浮层开启期间**按住主面板直接拖拽位置**
 - `Ctrl + Shift + C`：一键复制当前/本局战报到剪贴板（含每场历史摘要）
-- 自动在插件目录生成/读取 `combat_damage_meter.toml`，支持自定义 `ui_style`、`offset_x`、`offset_y`、`status_offset_x`、`status_offset_y`、`scale`、`opacity`、`compact`、`show_target`、`show_poise_bar`（默认 `true`）。
+- 自动在插件目录生成/读取 `combat_damage_meter.toml`（修改后约 1 秒内**自动热重载**，无需重启游戏），支持 `ui_style`、`offset_x`、`offset_y`、`status_offset_x`、`status_offset_y`、`scale`、`opacity`、`compact`、`show_target`、`show_poise_bar`、`show_status_bars`、`show_immunity_hint`、`show_sparkline`、`show_ttk`。
 
 ### 3. 顶部横幅与日志备份记录
 - 每场清房或中途战败时仍保留游戏内顶部横幅汇总与 `PLUGIN[community.combat_damage]` 详细日志。

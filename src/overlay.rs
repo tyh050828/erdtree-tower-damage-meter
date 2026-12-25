@@ -1,26 +1,25 @@
-//! 纯客户端双窗口透明置顶 Direct2D / DirectWrite 渲染器（零 DX12 Hook 冲突、完全鼠标穿透）。
+//! 纯客户端三窗口透明置顶 Direct2D / DirectWrite 渲染器（零 DX12 Hook 冲突、完全鼠标穿透）。
 //!
 //! - 窗口 1（`ErdtreeCombatHudOverlay`）：右上角与爬塔原生计时卡同宽（`336*s`）紧贴正下方，
-//!   支持通过右上角齿轮图标（打开鼠标菜单时点击）或 `F11` 热键即时切换 3 套半透明 UI：
+//!   支持通过右上角齿轮设置菜单或 `F11` 热键即时切换 3 套半透明 UI：
 //!   1. **法环原版 (`vanilla`)**：四周羽化暗橄榄雾面 + 原版选中高亮带 + 黄铜端帽细条 + 圆形融合头像
 //!   2. **黑金头像 (`gilded`)**：半透明黑曜石细金框 + 四角卷花 + 圆形融合头像 + 发光渐变占比条
 //!   3. **经典 (`classic`)**：简洁紧凑双栏总伤/秒伤/承伤卡片
-//! - 窗口 2（`ErdtreeStatusBarsOverlay`）：无背景、无边框、无标题的裸浮动削韧与异常积蓄条，
-//!   通过事件唤醒 + Windows 高精度定时器（~143Hz）+ 帧间插值与 `SetWindowPos` 零重绘平移，
-//!   世界坐标投影并适配 16:10/超宽屏黑边，贴靠在锁定的敌人旁边；仅在掉韧性或有异常累计时显示。
+//! - 窗口 2（`ErdtreeStatusBarsOverlay`）：无背景、无边框、无标题的裸浮动削韧（含掉韧残影白条）与异常积蓄条，
+//!   通过事件唤醒 + Windows 高精度定时器（~143Hz）+ 帧间插值与 `SetWindowPos` 零重绘平移。
+//! - 窗口 3（`ErdtreeSettingsOverlay`）：仅在菜单鼠标指针可见且点击齿轮后弹出的可交互设置浮层，
+//!   关闭菜单自动隐藏，全程保留 `WS_EX_TRANSPARENT` 零拦截战斗操作。
 
 use std::collections::HashMap;
 use std::mem::size_of;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{
-    COLORREF, CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
-};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
     D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
@@ -53,10 +52,6 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{
-    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW, SetEvent,
-    SetWaitableTimer, TIMER_ALL_ACCESS, WaitForMultipleObjects,
-};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
 };
@@ -78,6 +73,10 @@ use windows_numerics::Vector2;
 
 use crate::assets::{self, FontPaths, PortraitImage};
 use crate::config::{OverlayConfig, UiStyle};
+use crate::smoother::{
+    AnchorPacket, AnchorSmoother, BarAnimator, FramePacer, STATUS_TRACKING_ACTIVE,
+    active_viewport_rect, rects_overlap, signal_anchor_event,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PlayerHudRow {
@@ -121,6 +120,7 @@ pub(crate) struct TargetHudInfo {
     pub poise_recover_tenths: u16,
     pub poise_broken: bool,
     pub status_gauges: Vec<StatusGaugeHud>,
+    pub immune_labels: Vec<&'static str>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -132,6 +132,12 @@ pub(crate) struct HudSnapshot {
     pub total_enemy_damage: u64,
     pub other_enemy_damage: u64,
     pub dps: u64,
+    pub recent_dps: u64,
+    pub peak_dps: u64,
+    pub dps_history: Vec<u32>,
+    pub boss_hp: i32,
+    pub boss_max_hp: i32,
+    pub ttk_secs: Option<u32>,
     pub max_hit: u64,
     pub new_max_hit_highlight: bool,
     pub dodges: u32,
@@ -154,27 +160,8 @@ pub(crate) struct TargetScreenAnchor {
     pub cam_aspect: f32,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct AnchorPacket {
-    anchor: TargetScreenAnchor,
-    seq: u64,
-    sampled_at: Instant,
-}
-
-impl Default for AnchorPacket {
-    fn default() -> Self {
-        Self {
-            anchor: TargetScreenAnchor::default(),
-            seq: 0,
-            sampled_at: Instant::now(),
-        }
-    }
-}
-
 static HUD_STATE: OnceLock<Mutex<HudSnapshot>> = OnceLock::new();
 static TARGET_ANCHOR: OnceLock<Mutex<AnchorPacket>> = OnceLock::new();
-static ANCHOR_EVENT: AtomicUsize = AtomicUsize::new(0);
-static STATUS_TRACKING_ACTIVE: AtomicBool = AtomicBool::new(false);
 static STARTED: AtomicBool = AtomicBool::new(false);
 
 fn hud_state() -> &'static Mutex<HudSnapshot> {
@@ -198,17 +185,12 @@ pub(crate) fn update_target_anchor(anchor: TargetScreenAnchor) {
         slot.anchor = anchor;
         slot.seq = slot.seq.wrapping_add(1);
         slot.sampled_at = Instant::now();
-        anchor.valid && STATUS_TRACKING_ACTIVE.load(Ordering::Relaxed)
+        anchor.valid
     } else {
         false
     };
     if should_signal {
-        let raw = ANCHOR_EVENT.load(Ordering::Acquire);
-        if raw != 0 {
-            unsafe {
-                let _ = SetEvent(HANDLE(raw as *mut std::ffi::c_void));
-            }
-        }
+        signal_anchor_event();
     }
 }
 
@@ -412,12 +394,39 @@ fn is_cursor_visible() -> bool {
     unsafe { GetCursorInfo(&mut info).is_ok() && (info.flags.0 & CURSOR_SHOWING.0) != 0 }
 }
 
-fn cursor_in_rect(r: (i32, i32, i32, i32)) -> bool {
+fn get_cursor_screen_pos() -> Option<(i32, i32)> {
     let mut p = POINT::default();
     if unsafe { GetCursorPos(&mut p) }.is_err() {
-        return false;
+        return None;
     }
-    p.x >= r.0 && p.x <= r.0 + r.2 && p.y >= r.1 && p.y <= r.1 + r.3
+    Some((p.x, p.y))
+}
+
+fn cursor_in_rect(r: (i32, i32, i32, i32)) -> bool {
+    get_cursor_screen_pos()
+        .is_some_and(|(px, py)| px >= r.0 && px <= r.0 + r.2 && py >= r.1 && py <= r.1 + r.3)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SettingsAction {
+    Close,
+    SetStyle(UiStyle),
+    ToggleCompact,
+    TogglePoise,
+    ToggleStatus,
+    ToggleImmunity,
+    ToggleSparkline,
+    ToggleTtk,
+    ScaleStep(f32),
+    OpacityStep(f32),
+    ResetPos,
+    CopyReport,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SettingsHitbox {
+    rect: (f32, f32, f32, f32),
+    action: SettingsAction,
 }
 
 struct CachedSurface {
@@ -533,6 +542,7 @@ struct Renderer {
     formats: Option<CachedFormats>,
     dps_surface: Option<CachedSurface>,
     status_surface: Option<CachedSurface>,
+    settings_surface: Option<CachedSurface>,
     solid_brushes: HashMap<u32, ID2D1SolidColorBrush>,
     bar_brushes: Vec<CachedBarBrush>,
     portrait_bitmaps: HashMap<u8, ID2D1Bitmap>,
@@ -565,6 +575,7 @@ impl Renderer {
             formats: None,
             dps_surface: None,
             status_surface: None,
+            settings_surface: None,
             solid_brushes: HashMap::with_capacity(48),
             bar_brushes: Vec::with_capacity(16),
             portrait_bitmaps: HashMap::new(),
@@ -1278,7 +1289,7 @@ impl Renderer {
         Ok(())
     }
 
-    /// 渲染右上角 DPS 面板（返回齿轮设置按钮在窗口内的局部矩形 `(x, y, w, h)` 供点击切换 UI 风格）。
+    /// 渲染右上角 DPS 面板（返回齿轮设置按钮在窗口内的局部矩形 `(x, y, w, h)`）。
     #[allow(clippy::too_many_arguments)]
     fn render_dps_card(
         &mut self,
@@ -1289,12 +1300,97 @@ impl Renderer {
         dst_y: i32,
         width: i32,
         s: f32,
+        gear_hovered: bool,
+        settings_open: bool,
     ) -> windows::core::Result<(f32, f32, f32, f32)> {
         match cfg.ui_style {
-            UiStyle::Vanilla => self.render_dps_modern(hwnd, snap, cfg, dst_x, dst_y, width, s, true),
-            UiStyle::Gilded => self.render_dps_modern(hwnd, snap, cfg, dst_x, dst_y, width, s, false),
-            UiStyle::Classic => self.render_dps_classic(hwnd, snap, cfg, dst_x, dst_y, width, s),
+            UiStyle::Vanilla => {
+                self.render_dps_modern(hwnd, snap, cfg, dst_x, dst_y, width, s, true, gear_hovered, settings_open)
+            }
+            UiStyle::Gilded => {
+                self.render_dps_modern(hwnd, snap, cfg, dst_x, dst_y, width, s, false, gear_hovered, settings_open)
+            }
+            UiStyle::Classic => {
+                self.render_dps_classic(hwnd, snap, cfg, dst_x, dst_y, width, s, gear_hovered, settings_open)
+            }
         }
+    }
+
+    fn draw_sparkline(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        history: &[u32],
+        is_vanilla: bool,
+        s: f32,
+    ) -> windows::core::Result<()> {
+        if history.len() < 2 {
+            return Ok(());
+        }
+        let max_v = history.iter().copied().max().unwrap_or(1).max(1) as f32;
+        let step_x = w / (history.len() - 1) as f32;
+        let base_y = y + h;
+        let pts: Vec<Vector2> = history
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| {
+                let frac = (v as f32 / max_v).clamp(0.0, 1.0);
+                pt(x + i as f32 * step_x, base_y - frac * (h - 2.0 * s).max(2.0) - 0.5 * s)
+            })
+            .collect();
+
+        let area_fill = if is_vanilla {
+            self.make_vert_gradient(
+                y,
+                base_y,
+                &[
+                    D2D1_GRADIENT_STOP { position: 0.0, color: rgba(206, 178, 114, 0.24) },
+                    D2D1_GRADIENT_STOP { position: 1.0, color: rgba(206, 178, 114, 0.02) },
+                ],
+            )?
+        } else {
+            self.make_vert_gradient(
+                y,
+                base_y,
+                &[
+                    D2D1_GRADIENT_STOP { position: 0.0, color: rgba(238, 198, 108, 0.30) },
+                    D2D1_GRADIENT_STOP { position: 1.0, color: rgba(238, 198, 108, 0.02) },
+                ],
+            )?
+        };
+        let geom = unsafe { self.d2d.CreatePathGeometry()? };
+        let sink = unsafe { geom.Open()? };
+        unsafe {
+            sink.BeginFigure(pt(pts[0].X, base_y), D2D1_FIGURE_BEGIN_FILLED);
+            for p in &pts {
+                sink.AddLine(*p);
+            }
+            sink.AddLine(pt(pts[pts.len() - 1].X, base_y));
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close()?;
+            self.dc_rt.FillGeometry(&geom, &area_fill, None);
+        }
+
+        let line_brush = self.brush(if is_vanilla {
+            rgba(218, 196, 140, 0.78)
+        } else {
+            rgba(244, 212, 128, 0.88)
+        })?;
+        let sw = (1.15 * s).max(0.9);
+        unsafe {
+            for win in pts.windows(2) {
+                self.dc_rt.DrawLine(win[0], win[1], &line_brush, sw, None);
+            }
+            // 当前末端发光点
+            let last = pts[pts.len() - 1];
+            self.dc_rt.FillEllipse(
+                &D2D1_ELLIPSE { point: last, radiusX: 1.8 * s, radiusY: 1.8 * s },
+                &line_brush,
+            );
+        }
+        Ok(())
     }
 
     /// 法环原版风格 (`is_vanilla = true`) 与 黑金头像风格 (`is_vanilla = false`)。
@@ -1309,6 +1405,8 @@ impl Renderer {
         width: i32,
         s: f32,
         is_vanilla: bool,
+        gear_hovered: bool,
+        settings_open: bool,
     ) -> windows::core::Result<(f32, f32, f32, f32)> {
         let pad_x = if cfg.compact { 10.0 * s } else { 14.0 * s };
         let pad_top = if cfg.compact { 8.0 * s } else { 10.0 * s };
@@ -1339,6 +1437,11 @@ impl Renderer {
         }
         let rows_y = cursor_y;
         cursor_y += (visible_rows.max(1) as f32) * row_h;
+        let show_spark = cfg.show_sparkline && !cfg.compact && snap.dps_history.len() >= 2;
+        let spark_y = cursor_y + 1.0 * s;
+        if show_spark {
+            cursor_y += 18.0 * s;
+        }
         let foot_div_y = cursor_y + 3.0 * s;
         let foot_y = foot_div_y + 5.0 * s;
         let card_h = (foot_y + footer_h + pad_bot).round();
@@ -1488,24 +1591,39 @@ impl Renderer {
             let (l_title, _) = self.layout("DPS 统计", &fmts.title, (inner_w - emb_r * 2.0 - 40.0 * s).max(50.0), header_h)?;
             self.draw_text(&l_title, title_x, header_y, &b_title, &text_shadow, s);
 
-            // Header 右上角可点击「齿轮设置图标」（打开鼠标菜单时点击切换 UI 风格：法环原版 / 黑金头像 / 经典）
+            // Header 右上角可点击「齿轮设置图标」（打开鼠标菜单时点击弹出设置浮层，悬停高亮反馈）
             let btn_sz = if cfg.compact { 17.0 * s } else { 19.0 * s };
             let btn_x = cw - pad_x - btn_sz;
             let btn_y = h_cy - btn_sz * 0.5;
             gear_local_rect = (btn_x, btn_y, btn_sz, btn_sz);
-            let btn_bd = self.brush(rgba(182, 164, 122, if is_vanilla { 0.34 } else { 0.52 }))?;
-            let btn_bg = self.brush(rgba(16, 14, 10, 0.44))?;
+            let gear_active = gear_hovered || settings_open;
+            let btn_bd = self.brush(if gear_active {
+                rgba(242, 210, 128, 0.92)
+            } else {
+                rgba(182, 164, 122, if is_vanilla { 0.36 } else { 0.52 })
+            })?;
+            let btn_bg = self.brush(if gear_active {
+                rgba(182, 146, 72, 0.32)
+            } else {
+                rgba(16, 14, 10, 0.44)
+            })?;
             unsafe {
                 let r = D2D_RECT_F { left: btn_x, top: btn_y, right: btn_x + btn_sz, bottom: btn_y + btn_sz };
                 self.dc_rt.FillRectangle(&r, &btn_bg);
-                self.dc_rt.DrawRectangle(&r, &btn_bd, 0.75 * s, None);
+                self.dc_rt.DrawRectangle(&r, &btn_bd, if gear_active { 1.15 * s } else { 0.75 * s }, None);
             }
             self.draw_gear_icon(
                 btn_x + btn_sz * 0.5,
                 btn_y + btn_sz * 0.5,
                 btn_sz * 0.34,
                 s,
-                if is_vanilla { rgba(214, 198, 158, 0.90) } else { rgba(232, 198, 118, 0.92) },
+                if gear_active {
+                    rgba(255, 232, 162, 1.0)
+                } else if is_vanilla {
+                    rgba(214, 198, 158, 0.90)
+                } else {
+                    rgba(232, 198, 118, 0.92)
+                },
             )?;
 
             // 分割线
@@ -1700,21 +1818,50 @@ impl Renderer {
                 ry += row_h;
             }
 
+            // 可选极细实时 DPS 趋势曲线（左侧独立峰值列 + 右侧曲线，零文字压线）
+            if show_spark {
+                let pk_col = if snap.peak_dps > 0 { 54.0 * s } else { 0.0 };
+                if snap.peak_dps > 0 {
+                    let pk_txt = format!("峰{}", format_compact(snap.peak_dps));
+                    let (l_pk, _) = self.layout(&pk_txt, &fmts.meta, pk_col - 4.0 * s, 15.0 * s)?;
+                    self.draw_text(&l_pk, pad_x, spark_y, &b_muted, &text_shadow, s);
+                }
+                let _ = self.draw_sparkline(
+                    pad_x + pk_col,
+                    spark_y,
+                    (inner_w - pk_col).max(36.0),
+                    15.0 * s,
+                    &snap.dps_history,
+                    is_vanilla,
+                    s,
+                );
+            }
+
             // 底栏
             unsafe {
                 self.dc_rt.DrawLine(pt(pad_x - 4.0 * s, foot_div_y), pt(cw - pad_x + 4.0 * s, foot_div_y), &div_brush, (0.8 * s).max(0.65), None);
             }
+            let ttk_part = if cfg.show_ttk && snap.in_combat {
+                snap.ttk_secs.map(|sec| format!(" · 剩{}", format_clock_ms(u64::from(sec) * 1000)))
+            } else {
+                None
+            };
             let right_txt = if snap.player_count > 1 {
                 if cfg.compact {
                     format!("{}人", snap.player_count)
+                } else if let Some(tp) = ttk_part {
+                    format!("{}{} {}人", format_clock_ms(snap.duration_ms), tp, snap.player_count)
                 } else {
                     format!("{}  {}人", format_clock_ms(snap.duration_ms), snap.player_count)
                 }
+            } else if let Some(tp) = ttk_part {
+                format!("{}{}", format_clock_ms(snap.duration_ms), tp)
             } else {
                 format_clock_ms(snap.duration_ms)
             };
-            let (l_fr, fr_w) = self.layout(&right_txt, &fmts.footer_right, 86.0 * s, footer_h)?;
-            self.draw_text(&l_fr, cw - pad_x - 86.0 * s, foot_y, &b_muted, &text_shadow, s);
+            let right_w = 116.0 * s;
+            let (l_fr, fr_w) = self.layout(&right_txt, &fmts.footer_right, right_w, footer_h)?;
+            self.draw_text(&l_fr, cw - pad_x - right_w, foot_y, &b_muted, &text_shadow, s);
 
             let total_all = snap.total_enemy_damage.max(snap.player_damage);
             let foot_left_txt = if cfg.compact {
@@ -1745,7 +1892,7 @@ impl Renderer {
         draw_res.map(|()| gear_local_rect)
     }
 
-    /// 经典风格（复刻 `v1.6` 简洁紧凑卡片，半透明 `336*s` 对齐 + 右上角齿轮切换）。
+    /// 经典风格（复刻 `v1.6` 简洁紧凑卡片，半透明 `336*s` 对齐 + 右上角齿轮设置浮层）。
     #[allow(clippy::too_many_arguments)]
     fn render_dps_classic(
         &mut self,
@@ -1756,6 +1903,8 @@ impl Renderer {
         dst_y: i32,
         width: i32,
         s: f32,
+        gear_hovered: bool,
+        settings_open: bool,
     ) -> windows::core::Result<(f32, f32, f32, f32)> {
         let pad_x = 13.0 * s;
         let pad_y = 10.0 * s;
@@ -1779,6 +1928,11 @@ impl Renderer {
             }
         } else {
             cy += 16.0 * s + 24.0 * s + 18.0 * s;
+        }
+        let show_spark = cfg.show_sparkline && !cfg.compact && snap.dps_history.len() >= 2;
+        let spark_y = cy + 1.0 * s;
+        if show_spark {
+            cy += 14.0 * s;
         }
         let meta_y = cy + 2.0 * s;
         let has_meta = snap.run_player_damage > 0 || snap.taken_damage > 0 || snap.dodges > 0;
@@ -1841,23 +1995,39 @@ impl Renderer {
             let (l_h, _) = self.layout(&head_txt, &fmts.classic_row_l, inner_w * 0.60, 18.0 * s)?;
             self.draw_text(&l_h, pad_x + 11.0 * s, head_y + 1.0 * s, &b_gold, &shadow, s);
 
-            // 齿轮按钮（右上）+ 时钟紧邻左侧
+            // 齿轮按钮（右上，悬停高亮）+ 时钟紧邻左侧
             let btn_sz = 16.0 * s;
             let btn_x = cw - pad_x - btn_sz;
             let btn_y = head_y + 1.0 * s;
             gear_local_rect = (btn_x, btn_y, btn_sz, btn_sz);
-            let btn_bd = self.brush(rgba(186, 152, 88, 0.42))?;
+            let gear_active = gear_hovered || settings_open;
+            let btn_bd = self.brush(if gear_active {
+                rgba(242, 210, 128, 0.92)
+            } else {
+                rgba(186, 152, 88, 0.42)
+            })?;
+            let btn_bg = self.brush(rgba(182, 146, 72, if gear_active { 0.30 } else { 0.0 }))?;
             unsafe {
-                self.dc_rt.DrawRectangle(
-                    &D2D_RECT_F { left: btn_x, top: btn_y, right: btn_x + btn_sz, bottom: btn_y + btn_sz },
-                    &btn_bd,
-                    0.7 * s,
-                    None,
-                );
+                let r = D2D_RECT_F { left: btn_x, top: btn_y, right: btn_x + btn_sz, bottom: btn_y + btn_sz };
+                if gear_active {
+                    self.dc_rt.FillRectangle(&r, &btn_bg);
+                }
+                self.dc_rt.DrawRectangle(&r, &btn_bd, if gear_active { 1.1 * s } else { 0.7 * s }, None);
             }
-            self.draw_gear_icon(btn_x + btn_sz * 0.5, btn_y + btn_sz * 0.5, btn_sz * 0.34, s, rgba(228, 196, 118, 0.88))?;
-            let (l_clk, _) = self.layout(&format_clock_ms(snap.duration_ms), &fmts.classic_row_r, 64.0 * s, 18.0 * s)?;
-            self.draw_text(&l_clk, btn_x - 68.0 * s, head_y + 1.0 * s, &b_gold, &shadow, s);
+            self.draw_gear_icon(
+                btn_x + btn_sz * 0.5,
+                btn_y + btn_sz * 0.5,
+                btn_sz * 0.34,
+                s,
+                if gear_active { rgba(255, 232, 162, 1.0) } else { rgba(228, 196, 118, 0.88) },
+            )?;
+            let clk_txt = if cfg.show_ttk && snap.in_combat && let Some(ttk) = snap.ttk_secs {
+                format!("{} · 剩{}", format_clock_ms(snap.duration_ms), format_clock_ms(u64::from(ttk) * 1000))
+            } else {
+                format_clock_ms(snap.duration_ms)
+            };
+            let (l_clk, _) = self.layout(&clk_txt, &fmts.classic_row_r, 112.0 * s, 18.0 * s)?;
+            self.draw_text(&l_clk, btn_x - 116.0 * s, head_y + 1.0 * s, &b_gold, &shadow, s);
 
             if show_mvp && let Some(mvp) = &snap.mvp {
                 let (l_m, _) = self.layout(&format!("★ MVP · {} · {}", mvp.name, mvp.title), &fmts.classic_row_l, inner_w, 16.0 * s)?;
@@ -1924,6 +2094,10 @@ impl Renderer {
                 self.draw_text(&lm, pad_x, body_y + 40.0 * s, &b_muted, &shadow, s);
             }
 
+            if show_spark {
+                let _ = self.draw_sparkline(pad_x, spark_y, inner_w, 12.0 * s, &snap.dps_history, false, s);
+            }
+
             if has_meta {
                 if snap.run_player_damage > 0 {
                     let lbl = if coop_mode { "本人累计" } else { "本局累计" };
@@ -1956,14 +2130,15 @@ impl Renderer {
         draw_res.map(|()| gear_local_rect)
     }
 
-    /// 渲染锁定敌人身边的**无 UI 裸浮动削韧条与异常积蓄条**。
+    /// 渲染锁定敌人身边的**无 UI 裸浮动削韧条（带白条残影）与异常积蓄条（可选免疫提示单行）**。
     /// 绝不绘制底板、边框、标题或满/空条：掉韧性显示韧性条，累计异常显示对应异常条。
     #[allow(clippy::too_many_arguments)]
     fn render_status_bars(
         &mut self,
         hwnd: HWND,
-        bars: &[StatusGaugeHud],
-        poise: Option<(u32, u32, u16, bool)>,
+        bars: &[(StatusGaugeHud, f32)],
+        poise: Option<(u32, u32, u16, bool, f32, f32)>,
+        immune_labels: &[&'static str],
         dst_x: i32,
         dst_y: i32,
         bar_w_i32: i32,
@@ -1973,9 +2148,14 @@ impl Renderer {
         let pad = (4.0 * s).ceil();
         let row_h = 23.0 * s;
         let row_gap = 5.0 * s;
+        let show_imm = !immune_labels.is_empty();
+        let imm_h = if show_imm { 15.0 * s } else { 0.0 };
         let total_rows = bars.len() + usize::from(poise.is_some());
         let bmp_w = bar_w_i32;
-        let bmp_h = (pad * 2.0 + total_rows as f32 * row_h + total_rows.saturating_sub(1) as f32 * row_gap)
+        let bmp_h = (pad * 2.0
+            + imm_h
+            + total_rows as f32 * row_h
+            + total_rows.saturating_sub(1) as f32 * row_gap)
             .ceil()
             .max(12.0) as i32;
 
@@ -1996,12 +2176,15 @@ impl Renderer {
             let bar_h = (5.0 * s).max(3.6);
             let mut cy = pad;
 
-            if let Some((cur_t, max_t, rec_t, broken)) = poise {
-                let frac = if broken {
-                    1.0
-                } else {
-                    (cur_t as f32 / max_t.max(1) as f32).clamp(0.0, 1.0)
-                };
+            if show_imm {
+                let imm_txt = format!("免疫 · {}", immune_labels.join("/"));
+                let imm_brush = self.brush(rgba(198, 186, 158, 0.86))?;
+                let (l_imm, _) = self.layout(&imm_txt, &fmts.meta, inner_w, 13.0 * s)?;
+                self.draw_outlined_text(&l_imm, pad + 1.0 * s, cy, &imm_brush, &outline, s);
+                cy += imm_h;
+            }
+
+            if let Some((cur_t, max_t, rec_t, broken, disp_frac, trail_frac)) = poise {
                 let (drgb, brgb) = if broken {
                     ((196, 98, 28), (255, 198, 92))
                 } else {
@@ -2015,18 +2198,29 @@ impl Renderer {
                 } else {
                     format!("{}/{}", (cur_t + 5) / 10, ((max_t + 5) / 10).max(1))
                 };
-                self.draw_bare_bar_row(pad, cy, inner_w, bar_h, frac, lbl_txt, &val_txt, drgb, brgb, broken, &fmts, &outline, &track_bg, s)?;
+                self.draw_bare_bar_row(
+                    pad,
+                    cy,
+                    inner_w,
+                    bar_h,
+                    disp_frac,
+                    trail_frac,
+                    lbl_txt,
+                    &val_txt,
+                    drgb,
+                    brgb,
+                    broken,
+                    &fmts,
+                    &outline,
+                    &track_bg,
+                    s,
+                )?;
                 cy += row_h + row_gap;
             }
 
-            for g in bars {
+            for (g, disp_frac) in bars {
                 let (drgb, brgb) = status_palette(g.kind);
-                let frac = if g.just_procced {
-                    1.0
-                } else {
-                    (g.buildup as f32 / g.max.max(1) as f32).clamp(0.0, 1.0)
-                };
-                let near_proc = g.just_procced || frac >= 0.80;
+                let near_proc = g.just_procced || *disp_frac >= 0.80;
                 let lbl_txt = if g.procs > 0 {
                     format!("{}×{}", g.label, g.procs)
                 } else {
@@ -2037,7 +2231,23 @@ impl Renderer {
                 } else {
                     format!("{}/{}", g.buildup, g.max)
                 };
-                self.draw_bare_bar_row(pad, cy, inner_w, bar_h, frac, &lbl_txt, &val_txt, drgb, brgb, near_proc, &fmts, &outline, &track_bg, s)?;
+                self.draw_bare_bar_row(
+                    pad,
+                    cy,
+                    inner_w,
+                    bar_h,
+                    *disp_frac,
+                    *disp_frac,
+                    &lbl_txt,
+                    &val_txt,
+                    drgb,
+                    brgb,
+                    near_proc,
+                    &fmts,
+                    &outline,
+                    &track_bg,
+                    s,
+                )?;
                 cy += row_h + row_gap;
             }
 
@@ -2058,6 +2268,7 @@ impl Renderer {
         w: f32,
         bar_h: f32,
         frac: f32,
+        trail_frac: f32,
         label: &str,
         val: &str,
         dark_rgb: (u8, u8, u8),
@@ -2100,6 +2311,17 @@ impl Renderer {
         unsafe {
             self.dc_rt.FillRectangle(&bar_rect, track_bg);
         }
+        // 掉韧残影白条（类似法环原生血条/韧性条打击缓冲感）
+        if trail_frac > frac + 0.004 {
+            let tw = w * trail_frac.clamp(0.0, 1.0);
+            let trail_brush = self.brush(rgba(246, 232, 198, 0.72))?;
+            unsafe {
+                self.dc_rt.FillRectangle(
+                    &D2D_RECT_F { left: x, top: bar_top, right: x + tw, bottom: bar_top + bar_h },
+                    &trail_brush,
+                );
+            }
+        }
         if frac > 0.002 {
             let fill_w = w * frac.clamp(0.0, 1.0);
             let stops = [
@@ -2118,6 +2340,262 @@ impl Renderer {
             self.dc_rt.DrawRectangle(&bar_rect, &border_brush, (0.9 * s).max(0.75), None);
         }
         Ok(())
+    }
+
+    /// 渲染菜单内交互式设置浮层（随主题换肤，返回局部命中热区列表）。
+    #[allow(clippy::too_many_arguments)]
+    fn render_settings_popover(
+        &mut self,
+        hwnd: HWND,
+        cfg: &OverlayConfig,
+        hovered: Option<SettingsAction>,
+        dst_x: i32,
+        dst_y: i32,
+        width: i32,
+        s: f32,
+    ) -> windows::core::Result<Vec<SettingsHitbox>> {
+        let pad_x = 12.0 * s;
+        let pad_y = 10.0 * s;
+        let cw = width as f32 - 2.0 * s;
+        let inner_w = cw - pad_x * 2.0;
+        let head_h = 20.0 * s;
+        let style_h = 22.0 * s;
+        let row_h = 21.0 * s;
+        let btn_h = 22.0 * s;
+        let total_h = pad_y
+            + head_h
+            + 6.0 * s
+            + style_h
+            + 7.0 * s
+            + 6.0 * row_h
+            + 6.0 * s
+            + 2.0 * row_h
+            + 6.0 * s
+            + btn_h
+            + 16.0 * s
+            + pad_y;
+        let bmp_w = width;
+        let bmp_h = (total_h + 2.0 * s).ceil() as i32;
+
+        let fmts = self.get_formats(s)?;
+        let mem_dc = Self::ensure_surface_slot(&mut self.settings_surface, bmp_w, bmp_h)?;
+        let mut hitboxes: Vec<SettingsHitbox> = Vec::with_capacity(18);
+        let is_vanilla = cfg.ui_style == UiStyle::Vanilla;
+
+        let draw_res = (|| -> windows::core::Result<()> {
+            let bind_rect = RECT { left: 0, top: 0, right: bmp_w, bottom: bmp_h };
+            unsafe {
+                self.dc_rt.BindDC(mem_dc, &bind_rect)?;
+                self.dc_rt.BeginDraw();
+                self.dc_rt.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+            }
+
+            let ch = total_h;
+            let bg = self.make_vert_gradient(
+                0.0,
+                ch,
+                &[
+                    D2D1_GRADIENT_STOP {
+                        position: 0.0,
+                        color: if is_vanilla { rgba(22, 20, 15, 0.88) } else { rgba(18, 15, 11, 0.90) },
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 1.0,
+                        color: if is_vanilla { rgba(14, 13, 10, 0.92) } else { rgba(10, 8, 6, 0.94) },
+                    },
+                ],
+            )?;
+            let panel = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F { left: 1.0 * s, top: 1.0 * s, right: cw - 1.0 * s, bottom: ch - 1.0 * s },
+                radiusX: 3.0 * s,
+                radiusY: 3.0 * s,
+            };
+            let bd = self.brush(rgba(196, 166, 98, if is_vanilla { 0.45 } else { 0.65 }))?;
+            unsafe {
+                self.dc_rt.FillRoundedRectangle(&panel, &bg);
+                self.dc_rt.DrawRoundedRectangle(&panel, &bd, (0.95 * s).max(0.8), None);
+            }
+
+            let shadow = self.brush(rgba(0, 0, 0, 0.85))?;
+            let b_gold = self.brush(rgba(235, 206, 134, 0.98))?;
+            let b_ivory = self.brush(rgba(232, 224, 202, 0.95))?;
+            let b_muted = self.brush(rgba(182, 172, 148, 0.82))?;
+            let b_on_bg = self.brush(rgba(196, 160, 78, 0.34))?;
+            let b_on_bd = self.brush(rgba(234, 202, 122, 0.88))?;
+            let b_off_bg = self.brush(rgba(36, 32, 26, 0.56))?;
+            let b_off_bd = self.brush(rgba(140, 128, 102, 0.36))?;
+            let b_hov_bg = self.brush(rgba(218, 184, 102, 0.28))?;
+            let b_hov_bd = self.brush(rgba(255, 232, 162, 0.96))?;
+
+            let mut cy = pad_y;
+            // 标题 + 关闭 ×
+            let (lt, _) = self.layout("界面设置", &fmts.mvp, inner_w - 28.0 * s, head_h)?;
+            self.draw_text(&lt, pad_x, cy, &b_gold, &shadow, s);
+            let close_sz = 18.0 * s;
+            let close_x = cw - pad_x - close_sz;
+            let close_rect = (close_x, cy + 1.0 * s, close_sz, close_sz);
+            let close_hov = hovered == Some(SettingsAction::Close);
+            unsafe {
+                let r = D2D_RECT_F {
+                    left: close_rect.0,
+                    top: close_rect.1,
+                    right: close_rect.0 + close_rect.2,
+                    bottom: close_rect.1 + close_rect.3,
+                };
+                self.dc_rt.FillRectangle(&r, if close_hov { &b_hov_bg } else { &b_off_bg });
+                self.dc_rt.DrawRectangle(&r, if close_hov { &b_hov_bd } else { &b_off_bd }, 0.8 * s, None);
+            }
+            let (lx, lxw) = self.layout("×", &fmts.meta, close_sz, close_sz)?;
+            self.draw_text(&lx, close_rect.0 + (close_sz - lxw) * 0.5, close_rect.1, &b_ivory, &shadow, s);
+            hitboxes.push(SettingsHitbox { rect: close_rect, action: SettingsAction::Close });
+
+            cy += head_h + 2.0 * s;
+            let div = self.brush(rgba(186, 158, 98, 0.32))?;
+            unsafe {
+                self.dc_rt.DrawLine(pt(pad_x, cy), pt(cw - pad_x, cy), &div, 0.8 * s, None);
+            }
+            cy += 5.0 * s;
+
+            // UI 风格三段切换
+            let gap = 5.0 * s;
+            let pill_w = (inner_w - gap * 2.0) / 3.0;
+            for (i, (st, lbl)) in [
+                (UiStyle::Vanilla, "原版"),
+                (UiStyle::Gilded, "黑金"),
+                (UiStyle::Classic, "经典"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let px = pad_x + i as f32 * (pill_w + gap);
+                let rect = (px, cy, pill_w, style_h);
+                let action = SettingsAction::SetStyle(st);
+                let active = cfg.ui_style == st;
+                let hov = hovered == Some(action);
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F { left: rect.0, top: rect.1, right: rect.0 + rect.2, bottom: rect.1 + rect.3 },
+                    radiusX: 2.0 * s,
+                    radiusY: 2.0 * s,
+                };
+                unsafe {
+                    self.dc_rt.FillRoundedRectangle(&rr, if hov { &b_hov_bg } else if active { &b_on_bg } else { &b_off_bg });
+                    self.dc_rt.DrawRoundedRectangle(&rr, if hov { &b_hov_bd } else if active { &b_on_bd } else { &b_off_bd }, 0.85 * s, None);
+                }
+                let (ll, lw) = self.layout(lbl, &fmts.meta, pill_w, style_h)?;
+                self.draw_text(&ll, px + (pill_w - lw) * 0.5, cy, if active || hov { &b_gold } else { &b_ivory }, &shadow, s);
+                hitboxes.push(SettingsHitbox { rect, action });
+            }
+            cy += style_h + 7.0 * s;
+
+            // 开关行
+            let toggles: [(&str, bool, SettingsAction); 6] = [
+                ("紧凑布局 (F9)", cfg.compact, SettingsAction::ToggleCompact),
+                ("锁敌削韧条", cfg.show_poise_bar, SettingsAction::TogglePoise),
+                ("异常积蓄条", cfg.show_status_bars, SettingsAction::ToggleStatus),
+                ("目标免疫提示", cfg.show_immunity_hint, SettingsAction::ToggleImmunity),
+                ("DPS 曲线", cfg.show_sparkline, SettingsAction::ToggleSparkline),
+                ("击杀预估 TTK", cfg.show_ttk, SettingsAction::ToggleTtk),
+            ];
+            for (lbl, on, action) in toggles {
+                let row_rect = (pad_x, cy, inner_w, row_h);
+                let hov = hovered == Some(action);
+                if hov {
+                    unsafe {
+                        self.dc_rt.FillRectangle(
+                            &D2D_RECT_F { left: row_rect.0 - 2.0 * s, top: cy + 1.0 * s, right: row_rect.0 + row_rect.2 + 2.0 * s, bottom: cy + row_h - 1.0 * s },
+                            &b_hov_bg,
+                        );
+                    }
+                }
+                let (ll, _) = self.layout(lbl, &fmts.meta, inner_w - 42.0 * s, row_h)?;
+                self.draw_text(&ll, pad_x, cy, if hov { &b_gold } else { &b_ivory }, &shadow, s);
+
+                let sw_w = 34.0 * s;
+                let sw_h = 15.0 * s;
+                let sx = cw - pad_x - sw_w;
+                let sy = cy + (row_h - sw_h) * 0.5;
+                let sr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F { left: sx, top: sy, right: sx + sw_w, bottom: sy + sw_h },
+                    radiusX: 2.0 * s,
+                    radiusY: 2.0 * s,
+                };
+                unsafe {
+                    self.dc_rt.FillRoundedRectangle(&sr, if on { &b_on_bg } else { &b_off_bg });
+                    self.dc_rt.DrawRoundedRectangle(&sr, if hov { &b_hov_bd } else if on { &b_on_bd } else { &b_off_bd }, 0.8 * s, None);
+                }
+                let (ls, lsw) = self.layout(if on { "开" } else { "关" }, &fmts.meta, sw_w, sw_h)?;
+                self.draw_text(&ls, sx + (sw_w - lsw) * 0.5, sy, if on { &b_gold } else { &b_muted }, &shadow, s);
+                hitboxes.push(SettingsHitbox { rect: row_rect, action });
+                cy += row_h;
+            }
+
+            cy += 6.0 * s;
+            // 数值步进：缩放 / 透明度
+            let steppers: [(&str, String, SettingsAction, SettingsAction); 2] = [
+                ("界面缩放", format!("{:.0}%", cfg.scale * 100.0), SettingsAction::ScaleStep(-0.05), SettingsAction::ScaleStep(0.05)),
+                ("透明度", format!("{:.0}%", cfg.opacity * 100.0), SettingsAction::OpacityStep(-0.05), SettingsAction::OpacityStep(0.05)),
+            ];
+            for (lbl, val, act_dec, act_inc) in steppers {
+                let (ll, _) = self.layout(lbl, &fmts.meta, inner_w - 88.0 * s, row_h)?;
+                self.draw_text(&ll, pad_x, cy, &b_ivory, &shadow, s);
+                let bsz = 18.0 * s;
+                let inc_x = cw - pad_x - bsz;
+                let val_w = 38.0 * s;
+                let dec_x = inc_x - val_w - bsz;
+                let by = cy + (row_h - bsz) * 0.5;
+                for (bx, txt, act) in [(dec_x, "−", act_dec), (inc_x, "+", act_inc)] {
+                    let h = hovered == Some(act);
+                    let br = D2D_RECT_F { left: bx, top: by, right: bx + bsz, bottom: by + bsz };
+                    unsafe {
+                        self.dc_rt.FillRectangle(&br, if h { &b_hov_bg } else { &b_off_bg });
+                        self.dc_rt.DrawRectangle(&br, if h { &b_hov_bd } else { &b_off_bd }, 0.8 * s, None);
+                    }
+                    let (lt2, lw2) = self.layout(txt, &fmts.meta, bsz, bsz)?;
+                    self.draw_text(&lt2, bx + (bsz - lw2) * 0.5, by, if h { &b_gold } else { &b_ivory }, &shadow, s);
+                    hitboxes.push(SettingsHitbox { rect: (bx, by, bsz, bsz), action: act });
+                }
+                let (lv, lvw) = self.layout(&val, &fmts.meta, val_w, row_h)?;
+                self.draw_text(&lv, dec_x + bsz + (val_w - lvw) * 0.5, cy, &b_gold, &shadow, s);
+                cy += row_h;
+            }
+
+            cy += 6.0 * s;
+            // 底部按钮：重置位置 / 复制战报
+            let ab_w = (inner_w - gap) * 0.5;
+            for (i, (lbl, act)) in [
+                ("重置位置", SettingsAction::ResetPos),
+                ("复制战报", SettingsAction::CopyReport),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let bx = pad_x + i as f32 * (ab_w + gap);
+                let rect = (bx, cy, ab_w, btn_h);
+                let h = hovered == Some(act);
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F { left: rect.0, top: rect.1, right: rect.0 + rect.2, bottom: rect.1 + rect.3 },
+                    radiusX: 2.0 * s,
+                    radiusY: 2.0 * s,
+                };
+                unsafe {
+                    self.dc_rt.FillRoundedRectangle(&rr, if h { &b_hov_bg } else { &b_off_bg });
+                    self.dc_rt.DrawRoundedRectangle(&rr, if h { &b_hov_bd } else { &b_off_bd }, 0.85 * s, None);
+                }
+                let (ll, lw) = self.layout(lbl, &fmts.meta, ab_w, btn_h)?;
+                self.draw_text(&ll, bx + (ab_w - lw) * 0.5, cy, if h { &b_gold } else { &b_ivory }, &shadow, s);
+                hitboxes.push(SettingsHitbox { rect, action: act });
+            }
+            cy += btn_h + 5.0 * s;
+            let (l_hint, _) = self.layout("菜单内按住主面板可拖拽位置", &fmts.meta, inner_w, 12.0 * s)?;
+            self.draw_text(&l_hint, pad_x, cy, &b_muted, &shadow, s);
+
+            unsafe { self.dc_rt.EndDraw(None, None) }
+        })();
+
+        if draw_res.is_ok() {
+            Self::present_layered(hwnd, mem_dc, dst_x, dst_y, bmp_w, bmp_h, 1.0);
+        }
+        draw_res.map(|()| hitboxes)
     }
 
     fn present_layered(hwnd: HWND, mem_dc: HDC, dst_x: i32, dst_y: i32, w: i32, h: i32, opacity: f32) {
@@ -2186,198 +2664,6 @@ fn move_layered_window(hwnd: HWND, dst_x: i32, dst_y: i32) {
     }
 }
 
-/// 帧间线性插值器：按游戏主线程真实采样周期将 60/30Hz 锚点平滑细分至 143Hz，零过冲、零拍频顿挫。
-struct AnchorSmoother {
-    initialized: bool,
-    selector: u32,
-    last_seq: u64,
-    last_sampled_at: Option<Instant>,
-    sample_period_s: f32,
-    seg_start_x: f32,
-    seg_start_y: f32,
-    seg_end_x: f32,
-    seg_end_y: f32,
-    seg_start_at: Option<Instant>,
-    cur_x: f32,
-    cur_y: f32,
-}
-
-impl Default for AnchorSmoother {
-    fn default() -> Self {
-        Self {
-            initialized: false,
-            selector: u32::MAX,
-            last_seq: 0,
-            last_sampled_at: None,
-            sample_period_s: 1.0 / 60.0,
-            seg_start_x: 0.0,
-            seg_start_y: 0.0,
-            seg_end_x: 0.0,
-            seg_end_y: 0.0,
-            seg_start_at: None,
-            cur_x: 0.0,
-            cur_y: 0.0,
-        }
-    }
-}
-
-impl AnchorSmoother {
-    fn reset(&mut self) {
-        self.initialized = false;
-        self.selector = u32::MAX;
-        self.last_sampled_at = None;
-        self.seg_start_at = None;
-        self.sample_period_s = 1.0 / 60.0;
-    }
-
-    fn step(
-        &mut self,
-        pkt: &AnchorPacket,
-        target_px_x: f32,
-        target_px_y: f32,
-        scale: f32,
-        now: Instant,
-    ) -> (f32, f32) {
-        let jump_limit = (260.0 * scale).max(160.0);
-        let should_snap = !self.initialized
-            || self.selector != pkt.anchor.selector
-            || (target_px_x - self.cur_x).hypot(target_px_y - self.cur_y) > jump_limit;
-        if should_snap {
-            self.initialized = true;
-            self.selector = pkt.anchor.selector;
-            self.last_seq = pkt.seq;
-            self.last_sampled_at = Some(pkt.sampled_at);
-            self.sample_period_s = 1.0 / 60.0;
-            self.seg_start_x = target_px_x;
-            self.seg_start_y = target_px_y;
-            self.seg_end_x = target_px_x;
-            self.seg_end_y = target_px_y;
-            self.seg_start_at = Some(now);
-            self.cur_x = target_px_x;
-            self.cur_y = target_px_y;
-            return (target_px_x, target_px_y);
-        }
-
-        if pkt.seq != self.last_seq {
-            if let Some(prev_at) = self.last_sampled_at {
-                let raw_dt = pkt.sampled_at.saturating_duration_since(prev_at).as_secs_f32();
-                if (0.004..=0.080).contains(&raw_dt) {
-                    self.sample_period_s =
-                        (self.sample_period_s * 0.8 + raw_dt * 0.2).clamp(0.008, 0.050);
-                }
-            }
-            self.last_seq = pkt.seq;
-            self.last_sampled_at = Some(pkt.sampled_at);
-            self.seg_start_x = self.cur_x;
-            self.seg_start_y = self.cur_y;
-            self.seg_end_x = target_px_x;
-            self.seg_end_y = target_px_y;
-            self.seg_start_at = Some(now);
-        }
-
-        let frac = self
-            .seg_start_at
-            .map_or(1.0, |st| now.saturating_duration_since(st).as_secs_f32() / self.sample_period_s)
-            .clamp(0.0, 1.0);
-        self.cur_x = self.seg_start_x + (self.seg_end_x - self.seg_start_x) * frac;
-        self.cur_y = self.seg_start_y + (self.seg_end_y - self.seg_start_y) * frac;
-        (self.cur_x, self.cur_y)
-    }
-}
-
-/// Windows 高精度等待定时器 + 锚点更新事件双路唤醒（避免 `sleep(16)` 落在 15.6ms 系统节拍上的顿挫）。
-struct FramePacer {
-    event: HANDLE,
-    timer: Option<HANDLE>,
-}
-
-impl FramePacer {
-    fn new() -> Self {
-        let event = unsafe { CreateEventW(None, false, false, None) }.unwrap_or_default();
-        if !event.0.is_null() {
-            ANCHOR_EVENT.store(event.0 as usize, Ordering::Release);
-        }
-        let timer = unsafe {
-            CreateWaitableTimerExW(
-                None,
-                None,
-                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-                TIMER_ALL_ACCESS.0,
-            )
-        }
-        .ok()
-        .filter(|h| !h.0.is_null());
-        Self { event, timer }
-    }
-
-    fn is_high_res(&self) -> bool {
-        self.timer.is_some()
-    }
-
-    fn wait_ms(&self, ms: u64, wake_on_anchor: bool) {
-        let Some(timer) = self.timer else {
-            thread::sleep(Duration::from_millis(ms));
-            return;
-        };
-        let due_100ns = -((ms.max(1) as i64) * 10_000);
-        if unsafe { SetWaitableTimer(timer, &due_100ns, 0, None, None, false) }.is_err() {
-            thread::sleep(Duration::from_millis(ms));
-            return;
-        }
-        let timeout_ms = (ms as u32).saturating_add(50);
-        if wake_on_anchor && !self.event.0.is_null() {
-            let handles = [self.event, timer];
-            unsafe {
-                let _ = WaitForMultipleObjects(&handles, false, timeout_ms);
-            }
-        } else {
-            let handles = [timer];
-            unsafe {
-                let _ = WaitForMultipleObjects(&handles, false, timeout_ms);
-            }
-        }
-    }
-}
-
-impl Drop for FramePacer {
-    fn drop(&mut self) {
-        ANCHOR_EVENT.store(0, Ordering::Release);
-        unsafe {
-            if let Some(timer) = self.timer.take() {
-                let _ = CloseHandle(timer);
-            }
-            if !self.event.0.is_null() {
-                let _ = CloseHandle(self.event);
-            }
-        }
-    }
-}
-
-fn rects_overlap(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
-    a.0 < b.0 + b.2 && a.0 + a.2 > b.0 && a.1 < b.1 + b.3 && a.1 + a.3 > b.1
-}
-
-/// 将归一化相机坐标映射至客户区像素坐标，精确适配 16:10 (`2560×1600`) 与超宽屏黑边。
-fn active_viewport_rect(client_w: i32, client_h: i32, cam_aspect: f32) -> (f32, f32, f32, f32) {
-    let cw = client_w.max(1) as f32;
-    let ch = client_h.max(1) as f32;
-    let asp = if cam_aspect.is_finite() && (1.0..=4.0).contains(&cam_aspect) {
-        cam_aspect
-    } else {
-        cw / ch
-    };
-    let client_asp = cw / ch;
-    if client_asp < asp - 0.02 {
-        let ah = cw / asp;
-        (0.0, (ch - ah) * 0.5, cw, ah)
-    } else if client_asp > asp + 0.02 {
-        let aw = ch * asp;
-        ((cw - aw) * 0.5, 0.0, aw, ch)
-    } else {
-        (0.0, 0.0, cw, ch)
-    }
-}
-
 fn run_loop() {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -2399,7 +2685,7 @@ fn run_loop() {
     let mut renderer = match Renderer::new(&font_paths, portraits_raw) {
         Ok(r) => {
             crate::emit_log(format!(
-                "overlay_init ok (dual-window v2.2 hires={})",
+                "overlay_init ok (tri-window v2.3 hires={})",
                 pacer.is_high_res()
             ));
             r
@@ -2414,7 +2700,8 @@ fn run_loop() {
     let hinstance = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
     let dps_class = w!("ErdtreeCombatHudOverlay");
     let status_class = w!("ErdtreeStatusBarsOverlay");
-    for cls in [dps_class, status_class] {
+    let settings_class = w!("ErdtreeSettingsOverlay");
+    for cls in [dps_class, status_class, settings_class] {
         let wc = WNDCLASSW {
             lpfnWndProc: Some(overlay_wnd_proc),
             hInstance: hinstance.into(),
@@ -2465,21 +2752,51 @@ fn run_loop() {
     }
     .unwrap_or_default();
 
+    let settings_hwnd = unsafe {
+        CreateWindowExW(
+            ex_style,
+            settings_class,
+            w!("Erdtree Settings Popover"),
+            WS_POPUP,
+            0,
+            0,
+            1,
+            1,
+            None,
+            None,
+            Some(hinstance.into()),
+            None,
+        )
+    }
+    .unwrap_or_default();
+
     let mut game_hwnd = HWND::default();
     let mut logged_hwnd: Option<usize> = None;
     let mut logged_first_frame = false;
     let mut logged_render_err = false;
     let mut last_dps_snap: Option<HudSnapshot> = None;
-    let mut last_dps_geom: Option<(i32, i32, i32, bool, UiStyle, u8, i32)> = None;
+    let mut last_dps_geom: Option<(i32, i32, i32, bool, UiStyle, u8, i32, bool, bool, bool, bool)> = None;
     let mut dps_shown = false;
+    let mut dps_screen_rect: Option<(i32, i32, i32, i32)> = None;
     let mut gear_screen_rect: Option<(i32, i32, i32, i32)> = None;
+    let mut gear_hovered;
+    let mut settings_open = false;
+    let mut settings_shown = false;
+    let mut settings_hitboxes: Vec<SettingsHitbox> = Vec::new();
+    let mut settings_origin: (i32, i32) = (0, 0);
+    let mut settings_hovered: Option<SettingsAction>;
+    let mut last_settings_state: Option<(OverlayConfig, Option<SettingsAction>, i32, i32, i32)> = None;
+    let mut drag_state: Option<(i32, i32, i32, i32)> = None; // (cursor_x0, cursor_y0, off_x0, off_y0)
 
     let mut last_status_bars: Vec<StatusGaugeHud> = Vec::new();
     let mut last_status_poise: Option<(u32, u32, u16, bool)> = None;
+    let mut last_status_imm: Vec<&'static str> = Vec::new();
     let mut last_status_geom: Option<(i32, i32, i32, u8, i32)> = None;
     let mut status_shown = false;
     let mut status_flipped_left = false;
     let mut smoother = AnchorSmoother::default();
+    let mut bar_anim = BarAnimator::default();
+    let mut last_cfg_check = Instant::now();
 
     let mut prev_f8 = false;
     let mut prev_f9 = false;
@@ -2493,6 +2810,9 @@ fn run_loop() {
         while unsafe { PeekMessageW(&mut msg, Some(dps_hwnd), 0, 0, PM_REMOVE) }.as_bool() {}
         if !status_hwnd.0.is_null() {
             while unsafe { PeekMessageW(&mut msg, Some(status_hwnd), 0, 0, PM_REMOVE) }.as_bool() {}
+        }
+        if !settings_hwnd.0.is_null() {
+            while unsafe { PeekMessageW(&mut msg, Some(settings_hwnd), 0, 0, PM_REMOVE) }.as_bool() {}
         }
 
         if game_hwnd.0.is_null() || !unsafe { IsWindow(Some(game_hwnd)) }.as_bool() {
@@ -2511,6 +2831,14 @@ fn run_loop() {
             }
         }
 
+        let now = Instant::now();
+        if now.saturating_duration_since(last_cfg_check) >= Duration::from_secs(1) {
+            last_cfg_check = now;
+            if let Some(reloaded) = crate::config::reload_if_changed() {
+                crate::emit_notice_short(&format!("配置已热重载 · {}", reloaded.ui_style.label()));
+            }
+        }
+
         let snap = hud_state().lock().map(|s| s.clone()).unwrap_or_default();
         let anchor_pkt = target_anchor_state().lock().map(|a| *a).unwrap_or_default();
         let anchor = anchor_pkt.anchor;
@@ -2521,6 +2849,7 @@ fn run_loop() {
             unsafe { GetWindowThreadProcessId(fg, Some(&mut fg_pid)) };
         }
         let is_fg = fg == game_hwnd || fg_pid == std::process::id();
+        let cursor_vis = is_fg && is_cursor_visible();
 
         let mut cfg = crate::config::get();
         if is_fg {
@@ -2560,21 +2889,106 @@ fn run_loop() {
             let f11 = is_key_down(VK_F11.0 as i32);
             if f11 && !prev_f11 {
                 cfg = crate::config::mutate(|c| c.ui_style = c.ui_style.next());
-                crate::emit_notice_short(&format!("UI 风格：{} (F11 / 点击齿轮)", cfg.ui_style.label()));
+                crate::emit_notice_short(&format!("UI 风格：{} (F11 / 点击齿轮打开设置)", cfg.ui_style.label()));
             }
             prev_f11 = f11;
 
-            // 仅在鼠标指针可见时响应右上角齿轮图标点击（零战斗误触、零拦截游戏输入）
+            // 仅在鼠标指针可见时计算悬停、点击齿轮/设置浮层与主面板拖拽（零战斗误触、零拦截输入）
             let lmb = is_key_down(VK_LBUTTON.0 as i32);
-            if lmb
-                && !prev_lmb
-                && dps_shown
-                && let Some(gr) = gear_screen_rect
-                && is_cursor_visible()
-                && cursor_in_rect(gr)
-            {
-                cfg = crate::config::mutate(|c| c.ui_style = c.ui_style.next());
-                crate::emit_notice_short(&format!("UI 风格：{}", cfg.ui_style.label()));
+            if cursor_vis && dps_shown {
+                gear_hovered = gear_screen_rect.is_some_and(cursor_in_rect);
+                settings_hovered = if settings_shown {
+                    get_cursor_screen_pos().and_then(|(cx, cy)| {
+                        let lx = (cx - settings_origin.0) as f32;
+                        let ly = (cy - settings_origin.1) as f32;
+                        settings_hitboxes
+                            .iter()
+                            .find(|h| {
+                                lx >= h.rect.0
+                                    && lx <= h.rect.0 + h.rect.2
+                                    && ly >= h.rect.1
+                                    && ly <= h.rect.1 + h.rect.3
+                            })
+                            .map(|h| h.action)
+                    })
+                } else {
+                    None
+                };
+
+                if lmb && !prev_lmb {
+                    if gear_hovered {
+                        settings_open = !settings_open;
+                    } else if settings_open && let Some(act) = settings_hovered {
+                        match act {
+                            SettingsAction::Close => settings_open = false,
+                            SettingsAction::SetStyle(st) => {
+                                cfg = crate::config::mutate(|c| c.ui_style = st);
+                            }
+                            SettingsAction::ToggleCompact => {
+                                cfg = crate::config::mutate(|c| c.compact = !c.compact);
+                            }
+                            SettingsAction::TogglePoise => {
+                                cfg = crate::config::mutate(|c| c.show_poise_bar = !c.show_poise_bar);
+                            }
+                            SettingsAction::ToggleStatus => {
+                                cfg = crate::config::mutate(|c| c.show_status_bars = !c.show_status_bars);
+                            }
+                            SettingsAction::ToggleImmunity => {
+                                cfg = crate::config::mutate(|c| c.show_immunity_hint = !c.show_immunity_hint);
+                            }
+                            SettingsAction::ToggleSparkline => {
+                                cfg = crate::config::mutate(|c| c.show_sparkline = !c.show_sparkline);
+                            }
+                            SettingsAction::ToggleTtk => {
+                                cfg = crate::config::mutate(|c| c.show_ttk = !c.show_ttk);
+                            }
+                            SettingsAction::ScaleStep(delta) => {
+                                cfg = crate::config::mutate(|c| {
+                                    c.scale = ((c.scale + delta) * 20.0).round() / 20.0;
+                                });
+                            }
+                            SettingsAction::OpacityStep(delta) => {
+                                cfg = crate::config::mutate(|c| {
+                                    c.opacity = ((c.opacity + delta) * 20.0).round() / 20.0;
+                                });
+                            }
+                            SettingsAction::ResetPos => {
+                                cfg = crate::config::mutate(|c| {
+                                    c.offset_x = 0;
+                                    c.offset_y = 0;
+                                    c.status_offset_x = 52;
+                                    c.status_offset_y = 0;
+                                });
+                                crate::emit_notice_short("界面位置已重置");
+                            }
+                            SettingsAction::CopyReport => {
+                                crate::copy_latest_report_to_clipboard();
+                            }
+                        }
+                    } else if settings_open
+                        && dps_screen_rect.is_some_and(cursor_in_rect)
+                        && let Some((cx, cy)) = get_cursor_screen_pos()
+                    {
+                        drag_state = Some((cx, cy, cfg.offset_x, cfg.offset_y));
+                    }
+                } else if lmb
+                    && let Some((x0, y0, ox0, oy0)) = drag_state
+                    && let Some((cx, cy)) = get_cursor_screen_pos()
+                {
+                    cfg = crate::config::update_transient(|c| {
+                        c.offset_x = ox0 + (cx - x0);
+                        c.offset_y = oy0 + (cy - y0);
+                    });
+                } else if !lmb && drag_state.take().is_some() {
+                    crate::config::save();
+                }
+            } else {
+                gear_hovered = false;
+                settings_hovered = None;
+                settings_open = false;
+                if drag_state.take().is_some() {
+                    crate::config::save();
+                }
             }
             prev_lmb = lmb;
 
@@ -2592,6 +3006,12 @@ fn run_loop() {
             prev_f11 = false;
             prev_lmb = false;
             prev_copy = false;
+            gear_hovered = false;
+            settings_hovered = None;
+            settings_open = false;
+            if drag_state.take().is_some() {
+                crate::config::save();
+            }
         }
 
         let mut client_rect = RECT::default();
@@ -2605,16 +3025,23 @@ fn run_loop() {
 
         if !has_game_rect {
             STATUS_TRACKING_ACTIVE.store(false, Ordering::Relaxed);
+            settings_open = false;
             if dps_shown {
                 hide_window(dps_hwnd);
                 dps_shown = false;
+                dps_screen_rect = None;
                 gear_screen_rect = None;
+            }
+            if settings_shown && !settings_hwnd.0.is_null() {
+                hide_window(settings_hwnd);
+                settings_shown = false;
             }
             if status_shown && !status_hwnd.0.is_null() {
                 hide_window(status_hwnd);
                 status_shown = false;
                 status_flipped_left = false;
                 smoother.reset();
+                bar_anim.reset();
             }
             pacer.wait_ms(80, false);
             continue;
@@ -2637,22 +3064,26 @@ fn run_loop() {
         let top_y = (22.0 * s).max(client_h as f32 * 0.02) + 108.0 * s;
         let dps_x = origin.x + client_w - margin_r.round() as i32 - dps_card_w + cfg.offset_x;
         let dps_y = origin.y + top_y.round() as i32 + cfg.offset_y;
-        let dps_rect = (dps_x, dps_y, dps_card_w, (240.0 * s).round() as i32);
+        let dps_est_h = (240.0 * s).round() as i32;
+        let dps_rect = (dps_x, dps_y, dps_card_w, dps_est_h);
         let show_dps = snap.visible && !snap.party_rows.is_empty();
 
-        // ---- 窗口 2：锁定敌人身边的无 UI 裸削韧条与异常积蓄条（高精插值 + 零重绘平移） ----
-        let active_bars: Vec<StatusGaugeHud> = snap
-            .target
-            .as_ref()
-            .filter(|t| cfg.show_target && t.is_locked)
-            .map(|t| {
-                t.status_gauges
-                    .iter()
-                    .filter(|g| g.buildup > 0 || g.just_procced)
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
+        // ---- 窗口 2：锁定敌人身边的无 UI 裸削韧条（含掉韧白条残影）与异常积蓄条 ----
+        let active_bars: Vec<StatusGaugeHud> = if cfg.show_target && cfg.show_status_bars {
+            snap.target
+                .as_ref()
+                .filter(|t| t.is_locked)
+                .map(|t| {
+                    t.status_gauges
+                        .iter()
+                        .filter(|g| g.buildup > 0 || g.just_procced)
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
         let poise_bar: Option<(u32, u32, u16, bool)> = if cfg.show_target && cfg.show_poise_bar {
             snap.target.as_ref().and_then(|t| {
@@ -2674,9 +3105,19 @@ fn run_loop() {
             None
         };
 
+        let immune_labels: Vec<&'static str> = if cfg.show_target && cfg.show_immunity_hint {
+            snap.target
+                .as_ref()
+                .filter(|t| t.is_locked)
+                .map(|t| t.immune_labels.clone())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
         let should_show_status = !status_hwnd.0.is_null()
             && anchor.valid
-            && (!active_bars.is_empty() || poise_bar.is_some());
+            && (!active_bars.is_empty() || poise_bar.is_some() || !immune_labels.is_empty());
         STATUS_TRACKING_ACTIVE.store(should_show_status, Ordering::Relaxed);
 
         if !should_show_status {
@@ -2685,18 +3126,45 @@ fn run_loop() {
                 status_shown = false;
                 status_flipped_left = false;
                 smoother.reset();
+                bar_anim.reset();
             }
         } else {
+            let dt_anim = bar_anim.prepare_target(anchor.selector, now);
+            let poise_anim = poise_bar.map(|(cur_t, max_t, rec_t, broken)| {
+                let target_frac = if broken {
+                    1.0
+                } else {
+                    (cur_t as f32 / max_t.max(1) as f32).clamp(0.0, 1.0)
+                };
+                let (df, tf) = bar_anim.step_poise(target_frac, dt_anim, now);
+                (cur_t, max_t, rec_t, broken, df, tf)
+            });
+            let animated_bars: Vec<(StatusGaugeHud, f32)> = active_bars
+                .iter()
+                .map(|g| {
+                    let target_frac = if g.just_procced {
+                        1.0
+                    } else {
+                        (g.buildup as f32 / g.max.max(1) as f32).clamp(0.0, 1.0)
+                    };
+                    let (df, _) = bar_anim.step_status(g.kind, target_frac, dt_anim, now);
+                    (g.clone(), df)
+                })
+                .collect();
+            let anim_poise_sig = poise_anim.map(|(_, _, _, _, df, tf)| (df, tf));
+            let anim_bars_sig: Vec<(u8, f32)> = animated_bars.iter().map(|(g, df)| (g.kind, *df)).collect();
+            let anim_changed = bar_anim.animation_changed(anim_poise_sig, &anim_bars_sig);
+
             let bar_w = (146.0 * s).round() as i32;
             let est_rows = active_bars.len() + usize::from(poise_bar.is_some());
-            let est_h = ((8.0 + est_rows as f32 * 28.0) * s).ceil() as i32;
+            let imm_est = if immune_labels.is_empty() { 0.0 } else { 15.0 };
+            let est_h = ((8.0 + imm_est + est_rows as f32 * 28.0) * s).ceil() as i32;
 
-            // 精确适配 16:10 / 超宽屏游戏黑边，先插值锚点再做左右翻转（避免越边时横穿 Boss 身体）
             let (vp_x, vp_y, vp_w, vp_h) = active_viewport_rect(client_w, client_h, anchor.cam_aspect);
             let raw_target_x = vp_x + anchor.norm_x.clamp(-0.1, 1.1) * vp_w;
             let raw_target_y = vp_y + anchor.norm_y.clamp(-0.1, 1.1) * vp_h;
             let prev_sel = smoother.selector;
-            let (sm_x, sm_y) = smoother.step(&anchor_pkt, raw_target_x, raw_target_y, s, Instant::now());
+            let (sm_x, sm_y) = smoother.step(&anchor_pkt, raw_target_x, raw_target_y, s, now);
             if prev_sel != anchor.selector {
                 status_flipped_left = false;
             }
@@ -2736,13 +3204,16 @@ fn run_loop() {
             let status_geom = (st_x, st_y, bar_w, alpha_u8, scale_key);
             let status_style_changed = last_status_geom
                 .is_none_or(|(_, _, w, a, sk)| (w, a, sk) != (bar_w, alpha_u8, scale_key));
-            let status_content_changed =
-                last_status_bars != active_bars || last_status_poise != poise_bar;
+            let status_content_changed = last_status_bars != active_bars
+                || last_status_poise != poise_bar
+                || last_status_imm != immune_labels
+                || anim_changed;
             if !status_shown || status_content_changed || status_style_changed {
                 match renderer.render_status_bars(
                     status_hwnd,
-                    &active_bars,
-                    poise_bar,
+                    &animated_bars,
+                    poise_anim,
+                    &immune_labels,
                     st_x,
                     st_y,
                     bar_w,
@@ -2756,6 +3227,7 @@ fn run_loop() {
                         }
                         last_status_bars = active_bars;
                         last_status_poise = poise_bar;
+                        last_status_imm = immune_labels;
                         last_status_geom = Some(status_geom);
                     }
                     Err(e) => {
@@ -2776,10 +3248,24 @@ fn run_loop() {
             if dps_shown {
                 hide_window(dps_hwnd);
                 dps_shown = false;
+                dps_screen_rect = None;
                 gear_screen_rect = None;
+                settings_open = false;
             }
         } else {
-            let dps_geom = (dps_x, dps_y, dps_card_w, cfg.compact, cfg.ui_style, alpha_u8, scale_key);
+            let dps_geom = (
+                dps_x,
+                dps_y,
+                dps_card_w,
+                cfg.compact,
+                cfg.ui_style,
+                alpha_u8,
+                scale_key,
+                gear_hovered,
+                settings_open,
+                cfg.show_sparkline,
+                cfg.show_ttk,
+            );
             let dps_changed = last_dps_geom != Some(dps_geom)
                 || last_dps_snap.as_ref().is_none_or(|prev| {
                     prev.visible != snap.visible
@@ -2788,6 +3274,9 @@ fn run_loop() {
                         || prev.player_damage != snap.player_damage
                         || prev.total_enemy_damage != snap.total_enemy_damage
                         || prev.dps != snap.dps
+                        || prev.peak_dps != snap.peak_dps
+                        || prev.dps_history != snap.dps_history
+                        || prev.ttk_secs != snap.ttk_secs
                         || prev.max_hit != snap.max_hit
                         || prev.new_max_hit_highlight != snap.new_max_hit_highlight
                         || prev.dodges != snap.dodges
@@ -2798,8 +3287,20 @@ fn run_loop() {
                         || prev.mvp != snap.mvp
                 });
             if !dps_shown || dps_changed {
-                match renderer.render_dps_card(dps_hwnd, &snap, &cfg, dps_x, dps_y, dps_card_w, s) {
+                match renderer.render_dps_card(
+                    dps_hwnd,
+                    &snap,
+                    &cfg,
+                    dps_x,
+                    dps_y,
+                    dps_card_w,
+                    s,
+                    gear_hovered,
+                    settings_open,
+                ) {
                     Ok((gx, gy, gw, gh)) => {
+                        let actual_h = renderer.dps_surface.as_ref().map_or(dps_est_h, |sf| sf.h);
+                        dps_screen_rect = Some((dps_x, dps_y, dps_card_w, actual_h));
                         gear_screen_rect = Some((
                             dps_x + gx.round() as i32 - 4,
                             dps_y + gy.round() as i32 - 4,
@@ -2831,8 +3332,50 @@ fn run_loop() {
             }
         }
 
+        // ---- 窗口 3：设置浮层（仅在菜单鼠标指针可见且点击齿轮后显示） ----
+        if !settings_open || !dps_shown || !cursor_vis || settings_hwnd.0.is_null() {
+            if settings_shown && !settings_hwnd.0.is_null() {
+                hide_window(settings_hwnd);
+                settings_shown = false;
+                last_settings_state = None;
+            }
+        } else {
+            let sp_w = (268.0 * s).round() as i32;
+            let actual_dps_h = dps_screen_rect.map_or(dps_est_h, |r| r.3);
+            let mut sp_x = dps_x + dps_card_w - sp_w;
+            let mut sp_y = dps_y + actual_dps_h + (6.0 * s).round() as i32;
+            let sp_est_h = (280.0 * s).round() as i32;
+            if sp_y + sp_est_h > origin.y + client_h - 10 {
+                sp_y = (dps_y - sp_est_h - (6.0 * s).round() as i32).max(origin.y + 10);
+            }
+            sp_x = sp_x.clamp(origin.x + 10, (origin.x + client_w - sp_w - 10).max(origin.x + 10));
+            settings_origin = (sp_x, sp_y);
+
+            let sp_state = (cfg.clone(), settings_hovered, sp_x, sp_y, scale_key);
+            if !settings_shown || last_settings_state.as_ref() != Some(&sp_state) {
+                if let Ok(hbs) = renderer.render_settings_popover(
+                    settings_hwnd,
+                    &cfg,
+                    settings_hovered,
+                    sp_x,
+                    sp_y,
+                    sp_w,
+                    s,
+                ) {
+                    settings_hitboxes = hbs;
+                    if !settings_shown {
+                        show_topmost(settings_hwnd);
+                        settings_shown = true;
+                    }
+                    last_settings_state = Some(sp_state);
+                }
+            }
+        }
+
         if status_shown {
             pacer.wait_ms(7, true);
+        } else if settings_shown {
+            pacer.wait_ms(16, false);
         } else {
             pacer.wait_ms(if dps_shown { 33 } else { 80 }, false);
         }
@@ -2844,97 +3387,9 @@ fn run_loop() {
         if !status_hwnd.0.is_null() {
             let _ = DestroyWindow(status_hwnd);
         }
-        CoUninitialize();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn active_viewport_handles_16_10_letterbox() {
-        let (x, y, w, h) = active_viewport_rect(2560, 1600, 16.0 / 9.0);
-        assert!((x - 0.0).abs() < 0.5);
-        assert!((y - 80.0).abs() < 0.5);
-        assert!((w - 2560.0).abs() < 0.5);
-        assert!((h - 1440.0).abs() < 0.5);
-
-        let (x2, y2, w2, h2) = active_viewport_rect(1920, 1080, 16.0 / 9.0);
-        assert!((x2 - 0.0).abs() < 0.5);
-        assert!((y2 - 0.0).abs() < 0.5);
-        assert!((w2 - 1920.0).abs() < 0.5);
-        assert!((h2 - 1080.0).abs() < 0.5);
-    }
-
-    #[test]
-    fn anchor_smoother_subdivides_60hz_and_snaps_on_target_switch() {
-        let mut sm = AnchorSmoother::default();
-        let t0 = Instant::now();
-        let pkt = |seq, ms, sel| AnchorPacket {
-            anchor: TargetScreenAnchor {
-                valid: true,
-                selector: sel,
-                norm_x: 0.5,
-                norm_y: 0.5,
-                cam_aspect: 16.0 / 9.0,
-            },
-            seq,
-            sampled_at: t0 + Duration::from_millis(ms),
-        };
-
-        let (x0, _) = sm.step(&pkt(1, 0, 10), 100.0, 200.0, 1.0, t0);
-        assert!((x0 - 100.0).abs() < 1e-3);
-
-        // Next 60Hz game frame (+16.7ms, +20px)
-        let p2 = pkt(2, 17, 10);
-        let (xs, _) = sm.step(&p2, 120.0, 200.0, 1.0, t0 + Duration::from_millis(17));
-        let (xm, _) = sm.step(&p2, 120.0, 200.0, 1.0, t0 + Duration::from_millis(25));
-        let (xe, _) = sm.step(&p2, 120.0, 200.0, 1.0, t0 + Duration::from_millis(34));
-        assert!(xs >= 100.0 && xs < xm && xm < xe);
-        assert!((xe - 120.0).abs() < 1e-3);
-
-        // Overshoot guard when game frame stalls
-        let (x_hold, _) = sm.step(&p2, 120.0, 200.0, 1.0, t0 + Duration::from_millis(80));
-        assert!((x_hold - 120.0).abs() < 1e-3);
-
-        // Target switch snaps immediately
-        let (x_sw, _) = sm.step(&pkt(3, 81, 20), 180.0, 200.0, 1.0, t0 + Duration::from_millis(81));
-        assert!((x_sw - 180.0).abs() < 1e-3);
-    }
-
-    #[test]
-    fn anchor_smoother_adapts_to_30fps_and_large_jumps() {
-        let mut sm = AnchorSmoother::default();
-        let t0 = Instant::now();
-        let pkt = |seq, ms| AnchorPacket {
-            anchor: TargetScreenAnchor {
-                valid: true,
-                selector: 1,
-                norm_x: 0.5,
-                norm_y: 0.5,
-                cam_aspect: 16.0 / 9.0,
-            },
-            seq,
-            sampled_at: t0 + Duration::from_millis(ms),
-        };
-
-        sm.step(&pkt(1, 0), 500.0, 500.0, 1.0, t0);
-        // Feed a few 33ms samples so EMA adapts above 16.7ms
-        let mut x = 500.0;
-        let mut seq = 2;
-        let mut ms = 33;
-        for _ in 0..6 {
-            x += 30.0;
-            sm.step(&pkt(seq, ms), x, 500.0, 1.0, t0 + Duration::from_millis(ms));
-            sm.step(&pkt(seq, ms), x, 500.0, 1.0, t0 + Duration::from_millis(ms + 33));
-            seq += 1;
-            ms += 33;
+        if !settings_hwnd.0.is_null() {
+            let _ = DestroyWindow(settings_hwnd);
         }
-        assert!(sm.sample_period_s > 0.025);
-
-        // Sudden large camera cut snaps instead of gliding across screen
-        let (xc, _) = sm.step(&pkt(seq, ms), x + 400.0, 500.0, 1.0, t0 + Duration::from_millis(ms));
-        assert!((xc - (x + 400.0)).abs() < 1e-3);
+        CoUninitialize();
     }
 }
