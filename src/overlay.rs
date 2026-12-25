@@ -6,18 +6,21 @@
 //!   2. **黑金头像 (`gilded`)**：半透明黑曜石细金框 + 四角卷花 + 圆形融合头像 + 发光渐变占比条
 //!   3. **经典 (`classic`)**：简洁紧凑双栏总伤/秒伤/承伤卡片
 //! - 窗口 2（`ErdtreeStatusBarsOverlay`）：无背景、无边框、无标题的裸浮动削韧与异常积蓄条，
+//!   通过事件唤醒 + Windows 高精度定时器（~143Hz）+ 帧间插值与 `SetWindowPos` 零重绘平移，
 //!   世界坐标投影并适配 16:10/超宽屏黑边，贴靠在锁定的敌人旁边；仅在掉韧性或有异常累计时显示。
 
 use std::collections::HashMap;
 use std::mem::size_of;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Foundation::{
+    COLORREF, CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
     D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
@@ -50,6 +53,10 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateEventW, CreateWaitableTimerExW, SetEvent,
+    SetWaitableTimer, TIMER_ALL_ACCESS, WaitForMultipleObjects,
+};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
 };
@@ -61,9 +68,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GetClassNameW, GetClientRect, GetCursorInfo, GetCursorPos, GetForegroundWindow,
     GetWindowLongW, GetWindowThreadProcessId, HTTRANSPARENT, HWND_TOPMOST, IsIconic, IsWindow,
     IsWindowVisible, MA_NOACTIVATE, MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SW_HIDE,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos,
-    ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WM_MOUSEACTIVATE, WM_NCHITTEST, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WM_MOUSEACTIVATE,
+    WM_NCHITTEST, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{BOOL, HSTRING, Interface, PCWSTR, w};
 use windows_numerics::Vector2;
@@ -146,16 +154,35 @@ pub(crate) struct TargetScreenAnchor {
     pub cam_aspect: f32,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct AnchorPacket {
+    anchor: TargetScreenAnchor,
+    seq: u64,
+    sampled_at: Instant,
+}
+
+impl Default for AnchorPacket {
+    fn default() -> Self {
+        Self {
+            anchor: TargetScreenAnchor::default(),
+            seq: 0,
+            sampled_at: Instant::now(),
+        }
+    }
+}
+
 static HUD_STATE: OnceLock<Mutex<HudSnapshot>> = OnceLock::new();
-static TARGET_ANCHOR: OnceLock<Mutex<TargetScreenAnchor>> = OnceLock::new();
+static TARGET_ANCHOR: OnceLock<Mutex<AnchorPacket>> = OnceLock::new();
+static ANCHOR_EVENT: AtomicUsize = AtomicUsize::new(0);
+static STATUS_TRACKING_ACTIVE: AtomicBool = AtomicBool::new(false);
 static STARTED: AtomicBool = AtomicBool::new(false);
 
 fn hud_state() -> &'static Mutex<HudSnapshot> {
     HUD_STATE.get_or_init(|| Mutex::new(HudSnapshot::default()))
 }
 
-fn target_anchor_state() -> &'static Mutex<TargetScreenAnchor> {
-    TARGET_ANCHOR.get_or_init(|| Mutex::new(TargetScreenAnchor::default()))
+fn target_anchor_state() -> &'static Mutex<AnchorPacket> {
+    TARGET_ANCHOR.get_or_init(|| Mutex::new(AnchorPacket::default()))
 }
 
 pub(crate) fn update(snapshot: HudSnapshot) {
@@ -167,8 +194,21 @@ pub(crate) fn update(snapshot: HudSnapshot) {
 }
 
 pub(crate) fn update_target_anchor(anchor: TargetScreenAnchor) {
-    if let Ok(mut slot) = target_anchor_state().lock() {
-        *slot = anchor;
+    let should_signal = if let Ok(mut slot) = target_anchor_state().lock() {
+        slot.anchor = anchor;
+        slot.seq = slot.seq.wrapping_add(1);
+        slot.sampled_at = Instant::now();
+        anchor.valid && STATUS_TRACKING_ACTIVE.load(Ordering::Relaxed)
+    } else {
+        false
+    };
+    if should_signal {
+        let raw = ANCHOR_EVENT.load(Ordering::Acquire);
+        if raw != 0 {
+            unsafe {
+                let _ = SetEvent(HANDLE(raw as *mut std::ffi::c_void));
+            }
+        }
     }
 }
 
@@ -2132,6 +2172,187 @@ fn hide_window(hwnd: HWND) {
     }
 }
 
+fn move_layered_window(hwnd: HWND, dst_x: i32, dst_y: i32) {
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            dst_x,
+            dst_y,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW,
+        );
+    }
+}
+
+/// 帧间线性插值器：按游戏主线程真实采样周期将 60/30Hz 锚点平滑细分至 143Hz，零过冲、零拍频顿挫。
+struct AnchorSmoother {
+    initialized: bool,
+    selector: u32,
+    last_seq: u64,
+    last_sampled_at: Option<Instant>,
+    sample_period_s: f32,
+    seg_start_x: f32,
+    seg_start_y: f32,
+    seg_end_x: f32,
+    seg_end_y: f32,
+    seg_start_at: Option<Instant>,
+    cur_x: f32,
+    cur_y: f32,
+}
+
+impl Default for AnchorSmoother {
+    fn default() -> Self {
+        Self {
+            initialized: false,
+            selector: u32::MAX,
+            last_seq: 0,
+            last_sampled_at: None,
+            sample_period_s: 1.0 / 60.0,
+            seg_start_x: 0.0,
+            seg_start_y: 0.0,
+            seg_end_x: 0.0,
+            seg_end_y: 0.0,
+            seg_start_at: None,
+            cur_x: 0.0,
+            cur_y: 0.0,
+        }
+    }
+}
+
+impl AnchorSmoother {
+    fn reset(&mut self) {
+        self.initialized = false;
+        self.selector = u32::MAX;
+        self.last_sampled_at = None;
+        self.seg_start_at = None;
+        self.sample_period_s = 1.0 / 60.0;
+    }
+
+    fn step(
+        &mut self,
+        pkt: &AnchorPacket,
+        target_px_x: f32,
+        target_px_y: f32,
+        scale: f32,
+        now: Instant,
+    ) -> (f32, f32) {
+        let jump_limit = (260.0 * scale).max(160.0);
+        let should_snap = !self.initialized
+            || self.selector != pkt.anchor.selector
+            || (target_px_x - self.cur_x).hypot(target_px_y - self.cur_y) > jump_limit;
+        if should_snap {
+            self.initialized = true;
+            self.selector = pkt.anchor.selector;
+            self.last_seq = pkt.seq;
+            self.last_sampled_at = Some(pkt.sampled_at);
+            self.sample_period_s = 1.0 / 60.0;
+            self.seg_start_x = target_px_x;
+            self.seg_start_y = target_px_y;
+            self.seg_end_x = target_px_x;
+            self.seg_end_y = target_px_y;
+            self.seg_start_at = Some(now);
+            self.cur_x = target_px_x;
+            self.cur_y = target_px_y;
+            return (target_px_x, target_px_y);
+        }
+
+        if pkt.seq != self.last_seq {
+            if let Some(prev_at) = self.last_sampled_at {
+                let raw_dt = pkt.sampled_at.saturating_duration_since(prev_at).as_secs_f32();
+                if (0.004..=0.080).contains(&raw_dt) {
+                    self.sample_period_s =
+                        (self.sample_period_s * 0.8 + raw_dt * 0.2).clamp(0.008, 0.050);
+                }
+            }
+            self.last_seq = pkt.seq;
+            self.last_sampled_at = Some(pkt.sampled_at);
+            self.seg_start_x = self.cur_x;
+            self.seg_start_y = self.cur_y;
+            self.seg_end_x = target_px_x;
+            self.seg_end_y = target_px_y;
+            self.seg_start_at = Some(now);
+        }
+
+        let frac = self
+            .seg_start_at
+            .map_or(1.0, |st| now.saturating_duration_since(st).as_secs_f32() / self.sample_period_s)
+            .clamp(0.0, 1.0);
+        self.cur_x = self.seg_start_x + (self.seg_end_x - self.seg_start_x) * frac;
+        self.cur_y = self.seg_start_y + (self.seg_end_y - self.seg_start_y) * frac;
+        (self.cur_x, self.cur_y)
+    }
+}
+
+/// Windows 高精度等待定时器 + 锚点更新事件双路唤醒（避免 `sleep(16)` 落在 15.6ms 系统节拍上的顿挫）。
+struct FramePacer {
+    event: HANDLE,
+    timer: Option<HANDLE>,
+}
+
+impl FramePacer {
+    fn new() -> Self {
+        let event = unsafe { CreateEventW(None, false, false, None) }.unwrap_or_default();
+        if !event.0.is_null() {
+            ANCHOR_EVENT.store(event.0 as usize, Ordering::Release);
+        }
+        let timer = unsafe {
+            CreateWaitableTimerExW(
+                None,
+                None,
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS.0,
+            )
+        }
+        .ok()
+        .filter(|h| !h.0.is_null());
+        Self { event, timer }
+    }
+
+    fn is_high_res(&self) -> bool {
+        self.timer.is_some()
+    }
+
+    fn wait_ms(&self, ms: u64, wake_on_anchor: bool) {
+        let Some(timer) = self.timer else {
+            thread::sleep(Duration::from_millis(ms));
+            return;
+        };
+        let due_100ns = -((ms.max(1) as i64) * 10_000);
+        if unsafe { SetWaitableTimer(timer, &due_100ns, 0, None, None, false) }.is_err() {
+            thread::sleep(Duration::from_millis(ms));
+            return;
+        }
+        let timeout_ms = (ms as u32).saturating_add(50);
+        if wake_on_anchor && !self.event.0.is_null() {
+            let handles = [self.event, timer];
+            unsafe {
+                let _ = WaitForMultipleObjects(&handles, false, timeout_ms);
+            }
+        } else {
+            let handles = [timer];
+            unsafe {
+                let _ = WaitForMultipleObjects(&handles, false, timeout_ms);
+            }
+        }
+    }
+}
+
+impl Drop for FramePacer {
+    fn drop(&mut self) {
+        ANCHOR_EVENT.store(0, Ordering::Release);
+        unsafe {
+            if let Some(timer) = self.timer.take() {
+                let _ = CloseHandle(timer);
+            }
+            if !self.event.0.is_null() {
+                let _ = CloseHandle(self.event);
+            }
+        }
+    }
+}
+
 fn rects_overlap(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
     a.0 < b.0 + b.2 && a.0 + a.2 > b.0 && a.1 < b.1 + b.3 && a.1 + a.3 > b.1
 }
@@ -2174,9 +2395,13 @@ fn run_loop() {
         font_paths.body_serif.is_some()
     ));
 
+    let pacer = FramePacer::new();
     let mut renderer = match Renderer::new(&font_paths, portraits_raw) {
         Ok(r) => {
-            crate::emit_log("overlay_init ok (dual-window v2.1)".to_string());
+            crate::emit_log(format!(
+                "overlay_init ok (dual-window v2.2 hires={})",
+                pacer.is_high_res()
+            ));
             r
         }
         Err(e) => {
@@ -2253,7 +2478,8 @@ fn run_loop() {
     let mut last_status_poise: Option<(u32, u32, u16, bool)> = None;
     let mut last_status_geom: Option<(i32, i32, i32, u8, i32)> = None;
     let mut status_shown = false;
-    let mut smooth_pos: Option<(f32, f32, u32)> = None;
+    let mut status_flipped_left = false;
+    let mut smoother = AnchorSmoother::default();
 
     let mut prev_f8 = false;
     let mut prev_f9 = false;
@@ -2286,7 +2512,8 @@ fn run_loop() {
         }
 
         let snap = hud_state().lock().map(|s| s.clone()).unwrap_or_default();
-        let anchor = target_anchor_state().lock().map(|a| *a).unwrap_or_default();
+        let anchor_pkt = target_anchor_state().lock().map(|a| *a).unwrap_or_default();
+        let anchor = anchor_pkt.anchor;
 
         let fg = unsafe { GetForegroundWindow() };
         let mut fg_pid = 0u32;
@@ -2377,6 +2604,7 @@ fn run_loop() {
             && client_rect.bottom > 200;
 
         if !has_game_rect {
+            STATUS_TRACKING_ACTIVE.store(false, Ordering::Relaxed);
             if dps_shown {
                 hide_window(dps_hwnd);
                 dps_shown = false;
@@ -2385,9 +2613,10 @@ fn run_loop() {
             if status_shown && !status_hwnd.0.is_null() {
                 hide_window(status_hwnd);
                 status_shown = false;
-                smooth_pos = None;
+                status_flipped_left = false;
+                smoother.reset();
             }
-            thread::sleep(Duration::from_millis(80));
+            pacer.wait_ms(80, false);
             continue;
         }
 
@@ -2402,15 +2631,147 @@ fn run_loop() {
             let _ = ClientToScreen(game_hwnd, &mut origin);
         }
 
-        // ---- 窗口 1：右上角 DPS 统计卡（与 run_clock 同宽 336*s 严丝对齐） ----
+        // 先计算右上角 DPS 面板几何，确保锁敌条先完成高精度平移，不被 DPS 面板重绘拖慢。
         let dps_card_w = (if cfg.compact { 268.0 } else { 336.0 } * s).round() as i32;
         let margin_r = (24.0 * s).max(client_w as f32 * 0.016);
         let top_y = (22.0 * s).max(client_h as f32 * 0.02) + 108.0 * s;
         let dps_x = origin.x + client_w - margin_r.round() as i32 - dps_card_w + cfg.offset_x;
         let dps_y = origin.y + top_y.round() as i32 + cfg.offset_y;
         let dps_rect = (dps_x, dps_y, dps_card_w, (240.0 * s).round() as i32);
-
         let show_dps = snap.visible && !snap.party_rows.is_empty();
+
+        // ---- 窗口 2：锁定敌人身边的无 UI 裸削韧条与异常积蓄条（高精插值 + 零重绘平移） ----
+        let active_bars: Vec<StatusGaugeHud> = snap
+            .target
+            .as_ref()
+            .filter(|t| cfg.show_target && t.is_locked)
+            .map(|t| {
+                t.status_gauges
+                    .iter()
+                    .filter(|g| g.buildup > 0 || g.just_procced)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let poise_bar: Option<(u32, u32, u16, bool)> = if cfg.show_target && cfg.show_poise_bar {
+            snap.target.as_ref().and_then(|t| {
+                if t.is_locked
+                    && t.poise_max_tenths > 0
+                    && (t.poise_broken || t.poise_cur_tenths < t.poise_max_tenths)
+                {
+                    Some((
+                        t.poise_cur_tenths,
+                        t.poise_max_tenths,
+                        t.poise_recover_tenths,
+                        t.poise_broken,
+                    ))
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+
+        let should_show_status = !status_hwnd.0.is_null()
+            && anchor.valid
+            && (!active_bars.is_empty() || poise_bar.is_some());
+        STATUS_TRACKING_ACTIVE.store(should_show_status, Ordering::Relaxed);
+
+        if !should_show_status {
+            if status_shown && !status_hwnd.0.is_null() {
+                hide_window(status_hwnd);
+                status_shown = false;
+                status_flipped_left = false;
+                smoother.reset();
+            }
+        } else {
+            let bar_w = (146.0 * s).round() as i32;
+            let est_rows = active_bars.len() + usize::from(poise_bar.is_some());
+            let est_h = ((8.0 + est_rows as f32 * 28.0) * s).ceil() as i32;
+
+            // 精确适配 16:10 / 超宽屏游戏黑边，先插值锚点再做左右翻转（避免越边时横穿 Boss 身体）
+            let (vp_x, vp_y, vp_w, vp_h) = active_viewport_rect(client_w, client_h, anchor.cam_aspect);
+            let raw_target_x = vp_x + anchor.norm_x.clamp(-0.1, 1.1) * vp_w;
+            let raw_target_y = vp_y + anchor.norm_y.clamp(-0.1, 1.1) * vp_h;
+            let prev_sel = smoother.selector;
+            let (sm_x, sm_y) = smoother.step(&anchor_pkt, raw_target_x, raw_target_y, s, Instant::now());
+            if prev_sel != anchor.selector {
+                status_flipped_left = false;
+            }
+
+            let right_x = origin.x + (sm_x + cfg.status_offset_x as f32 * s).round() as i32;
+            let mut st_y =
+                origin.y + (sm_y - est_h as f32 * 0.5 + cfg.status_offset_y as f32 * s).round() as i32;
+
+            let min_x = origin.x + (14.0 * s).round() as i32;
+            let max_x = origin.x + client_w - bar_w - (14.0 * s).round() as i32;
+            let min_y = origin.y + (14.0 * s).round() as i32;
+            let max_y = origin.y + client_h - est_h - (14.0 * s).round() as i32;
+
+            let flip_pad = (24.0 * s).round() as i32;
+            let dps_active_for_flip = show_dps || dps_shown;
+            let want_flip = if status_flipped_left {
+                right_x > max_x - flip_pad
+                    || (dps_active_for_flip
+                        && rects_overlap(
+                            (right_x - flip_pad, st_y, bar_w + flip_pad * 2, est_h),
+                            dps_rect,
+                        ))
+            } else {
+                right_x > max_x
+                    || (dps_active_for_flip && rects_overlap((right_x, st_y, bar_w, est_h), dps_rect))
+            };
+            status_flipped_left = want_flip;
+
+            let mut st_x = if want_flip {
+                origin.x + (sm_x - cfg.status_offset_x.abs() as f32 * s).round() as i32 - bar_w
+            } else {
+                right_x
+            };
+            st_x = st_x.clamp(min_x, max_x.max(min_x));
+            st_y = st_y.clamp(min_y, max_y.max(min_y));
+
+            let status_geom = (st_x, st_y, bar_w, alpha_u8, scale_key);
+            let status_style_changed = last_status_geom
+                .is_none_or(|(_, _, w, a, sk)| (w, a, sk) != (bar_w, alpha_u8, scale_key));
+            let status_content_changed =
+                last_status_bars != active_bars || last_status_poise != poise_bar;
+            if !status_shown || status_content_changed || status_style_changed {
+                match renderer.render_status_bars(
+                    status_hwnd,
+                    &active_bars,
+                    poise_bar,
+                    st_x,
+                    st_y,
+                    bar_w,
+                    s,
+                    cfg.opacity,
+                ) {
+                    Ok(()) => {
+                        if !status_shown {
+                            show_topmost(status_hwnd);
+                            status_shown = true;
+                        }
+                        last_status_bars = active_bars;
+                        last_status_poise = poise_bar;
+                        last_status_geom = Some(status_geom);
+                    }
+                    Err(e) => {
+                        if !logged_render_err {
+                            logged_render_err = true;
+                            crate::emit_log(format!("status_overlay_render_err={e:?}"));
+                        }
+                    }
+                }
+            } else if last_status_geom != Some(status_geom) {
+                move_layered_window(status_hwnd, st_x, st_y);
+                last_status_geom = Some(status_geom);
+            }
+        }
+
+        // ---- 窗口 1：右上角 DPS 统计卡（与 run_clock 同宽 336*s 严丝对齐） ----
         if !show_dps {
             if dps_shown {
                 hide_window(dps_hwnd);
@@ -2470,143 +2831,11 @@ fn run_loop() {
             }
         }
 
-        // ---- 窗口 2：锁定敌人身边的无 UI 裸削韧条与异常积蓄条 ----
-        let active_bars: Vec<StatusGaugeHud> = snap
-            .target
-            .as_ref()
-            .filter(|t| cfg.show_target && t.is_locked)
-            .map(|t| {
-                t.status_gauges
-                    .iter()
-                    .filter(|g| g.buildup > 0 || g.just_procced)
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let poise_bar: Option<(u32, u32, u16, bool)> = if cfg.show_target && cfg.show_poise_bar {
-            snap.target.as_ref().and_then(|t| {
-                if t.is_locked
-                    && t.poise_max_tenths > 0
-                    && (t.poise_broken || t.poise_cur_tenths < t.poise_max_tenths)
-                {
-                    Some((t.poise_cur_tenths, t.poise_max_tenths, t.poise_recover_tenths, t.poise_broken))
-                } else {
-                    None
-                }
-            })
+        if status_shown {
+            pacer.wait_ms(7, true);
         } else {
-            None
-        };
-
-        let should_show_status = !status_hwnd.0.is_null()
-            && anchor.valid
-            && (!active_bars.is_empty() || poise_bar.is_some());
-
-        if !should_show_status {
-            if status_shown && !status_hwnd.0.is_null() {
-                hide_window(status_hwnd);
-                status_shown = false;
-                smooth_pos = None;
-            }
-            thread::sleep(Duration::from_millis(if dps_shown { 33 } else { 80 }));
-            continue;
+            pacer.wait_ms(if dps_shown { 33 } else { 80 }, false);
         }
-
-        let bar_w = (146.0 * s).round() as i32;
-        let est_rows = active_bars.len() + usize::from(poise_bar.is_some());
-        let est_h = ((8.0 + est_rows as f32 * 28.0) * s).ceil() as i32;
-
-        // 精确适配 16:10 / 超宽屏游戏黑边
-        let (vp_x, vp_y, vp_w, vp_h) = active_viewport_rect(client_w, client_h, anchor.cam_aspect);
-        let target_px_x = vp_x + anchor.norm_x.clamp(-0.1, 1.1) * vp_w;
-        let target_px_y = vp_y + anchor.norm_y.clamp(-0.1, 1.1) * vp_h;
-
-        let mut st_x = origin.x + (target_px_x + cfg.status_offset_x as f32 * s).round() as i32;
-        let mut st_y = origin.y + (target_px_y - est_h as f32 * 0.5 + cfg.status_offset_y as f32 * s).round() as i32;
-
-        let min_x = origin.x + (14.0 * s).round() as i32;
-        let max_x = origin.x + client_w - bar_w - (14.0 * s).round() as i32;
-        let min_y = origin.y + (14.0 * s).round() as i32;
-        let max_y = origin.y + client_h - est_h - (14.0 * s).round() as i32;
-
-        let right_edge_hit = st_x > max_x;
-        let overlaps_dps = dps_shown && rects_overlap((st_x, st_y, bar_w, est_h), dps_rect);
-        if right_edge_hit || overlaps_dps {
-            st_x = origin.x
-                + (target_px_x - cfg.status_offset_x.abs() as f32 * s).round() as i32
-                - bar_w;
-        }
-        st_x = st_x.clamp(min_x, max_x.max(min_x));
-        st_y = st_y.clamp(min_y, max_y.max(min_y));
-
-        let (final_x, final_y) = match smooth_pos {
-            Some((px, py, sel))
-                if sel == anchor.selector
-                    && (st_x as f32 - px).hypot(st_y as f32 - py) < 260.0 * s =>
-            {
-                let nx = px + (st_x as f32 - px) * 0.44;
-                let ny = py + (st_y as f32 - py) * 0.44;
-                smooth_pos = Some((nx, ny, sel));
-                (nx.round() as i32, ny.round() as i32)
-            }
-            _ => {
-                smooth_pos = Some((st_x as f32, st_y as f32, anchor.selector));
-                (st_x, st_y)
-            }
-        };
-
-        let status_geom = (final_x, final_y, bar_w, alpha_u8, scale_key);
-        let status_style_changed = last_status_geom
-            .is_none_or(|(_, _, w, a, sk)| (w, a, sk) != (bar_w, alpha_u8, scale_key));
-        let status_content_changed =
-            last_status_bars != active_bars || last_status_poise != poise_bar;
-        if !status_shown || status_content_changed || status_style_changed {
-            match renderer.render_status_bars(
-                status_hwnd,
-                &active_bars,
-                poise_bar,
-                final_x,
-                final_y,
-                bar_w,
-                s,
-                cfg.opacity,
-            ) {
-                Ok(()) => {
-                    if !status_shown {
-                        show_topmost(status_hwnd);
-                        status_shown = true;
-                    }
-                    last_status_bars = active_bars;
-                    last_status_poise = poise_bar;
-                    last_status_geom = Some(status_geom);
-                }
-                Err(e) => {
-                    if !logged_render_err {
-                        logged_render_err = true;
-                        crate::emit_log(format!("status_overlay_render_err={e:?}"));
-                    }
-                }
-            }
-        } else if last_status_geom != Some(status_geom) {
-            let dst_pt = POINT { x: final_x, y: final_y };
-            unsafe {
-                let _ = UpdateLayeredWindow(
-                    status_hwnd,
-                    None,
-                    Some(&dst_pt),
-                    None,
-                    None,
-                    None,
-                    COLORREF(0),
-                    None,
-                    ULW_ALPHA,
-                );
-            }
-            last_status_geom = Some(status_geom);
-        }
-
-        thread::sleep(Duration::from_millis(16));
     }
 
     #[allow(unreachable_code)]
@@ -2636,5 +2865,76 @@ mod tests {
         assert!((y2 - 0.0).abs() < 0.5);
         assert!((w2 - 1920.0).abs() < 0.5);
         assert!((h2 - 1080.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn anchor_smoother_subdivides_60hz_and_snaps_on_target_switch() {
+        let mut sm = AnchorSmoother::default();
+        let t0 = Instant::now();
+        let pkt = |seq, ms, sel| AnchorPacket {
+            anchor: TargetScreenAnchor {
+                valid: true,
+                selector: sel,
+                norm_x: 0.5,
+                norm_y: 0.5,
+                cam_aspect: 16.0 / 9.0,
+            },
+            seq,
+            sampled_at: t0 + Duration::from_millis(ms),
+        };
+
+        let (x0, _) = sm.step(&pkt(1, 0, 10), 100.0, 200.0, 1.0, t0);
+        assert!((x0 - 100.0).abs() < 1e-3);
+
+        // Next 60Hz game frame (+16.7ms, +20px)
+        let p2 = pkt(2, 17, 10);
+        let (xs, _) = sm.step(&p2, 120.0, 200.0, 1.0, t0 + Duration::from_millis(17));
+        let (xm, _) = sm.step(&p2, 120.0, 200.0, 1.0, t0 + Duration::from_millis(25));
+        let (xe, _) = sm.step(&p2, 120.0, 200.0, 1.0, t0 + Duration::from_millis(34));
+        assert!(xs >= 100.0 && xs < xm && xm < xe);
+        assert!((xe - 120.0).abs() < 1e-3);
+
+        // Overshoot guard when game frame stalls
+        let (x_hold, _) = sm.step(&p2, 120.0, 200.0, 1.0, t0 + Duration::from_millis(80));
+        assert!((x_hold - 120.0).abs() < 1e-3);
+
+        // Target switch snaps immediately
+        let (x_sw, _) = sm.step(&pkt(3, 81, 20), 180.0, 200.0, 1.0, t0 + Duration::from_millis(81));
+        assert!((x_sw - 180.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn anchor_smoother_adapts_to_30fps_and_large_jumps() {
+        let mut sm = AnchorSmoother::default();
+        let t0 = Instant::now();
+        let pkt = |seq, ms| AnchorPacket {
+            anchor: TargetScreenAnchor {
+                valid: true,
+                selector: 1,
+                norm_x: 0.5,
+                norm_y: 0.5,
+                cam_aspect: 16.0 / 9.0,
+            },
+            seq,
+            sampled_at: t0 + Duration::from_millis(ms),
+        };
+
+        sm.step(&pkt(1, 0), 500.0, 500.0, 1.0, t0);
+        // Feed a few 33ms samples so EMA adapts above 16.7ms
+        let mut x = 500.0;
+        let mut seq = 2;
+        let mut ms = 33;
+        for _ in 0..6 {
+            x += 30.0;
+            sm.step(&pkt(seq, ms), x, 500.0, 1.0, t0 + Duration::from_millis(ms));
+            sm.step(&pkt(seq, ms), x, 500.0, 1.0, t0 + Duration::from_millis(ms + 33));
+            seq += 1;
+            ms += 33;
+        }
+        assert!(sm.sample_period_s > 0.025);
+
+        // Sudden large camera cut snaps instead of gliding across screen
+        let (xc, _) = sm.step(&pkt(seq, ms), x + 400.0, 500.0, 1.0, t0 + Duration::from_millis(ms));
+        assert!((xc - (x + 400.0)).abs() < 1e-3);
     }
 }

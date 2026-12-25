@@ -36,7 +36,7 @@ pub(crate) struct FontPaths {
     pub body_serif: Option<PathBuf>,
 }
 
-/// 根据 `PlayerGameData::archetype` 返回对应的爬塔职业中文名（兼容 v142–v149）。
+/// 根据 `PlayerGameData::archetype` 返回对应的爬塔职业中文名（兼容 v142–v152）。
 #[cfg(test)]
 pub(crate) fn archetype_label(archetype: u8) -> Option<&'static str> {
     match archetype {
@@ -113,7 +113,7 @@ pub(crate) fn load_font_paths(scene_assets: Option<&Path>) -> FontPaths {
 
 /// 从 `scene-assets/class-art/` 加载并裁切全部 8 职业头像（缺失时跳过，渲染端优雅回退）。
 ///
-/// 映射关系已从 `erdtree_tower_preview_v149.dll` 实测确认（`[0, 7, 4, 5, 2, 6, 3, 8]`）：
+/// 映射关系已从 `erdtree_tower_preview_v149.dll` 与 `v152.dll` 实测确认（`[0, 7, 4, 5, 2, 6, 3, 8]`）：
 /// - `0` Vagabond（守誓骑士）-> `classes.rgba` (0, 0)
 /// - `2` Hero（勇者）         -> `classes.rgba` (1, 0)
 /// - `7` Samurai（影刃）      -> `classes.rgba` (2, 0)

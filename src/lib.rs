@@ -3085,7 +3085,7 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
 
     let desc = TowerModDesc {
         id: c"community.combat_damage".as_ptr(),
-        version: c"2.1.0".as_ptr(),
+        version: c"2.2.0".as_ptr(),
         name: c"弱点侦测 & 伤害统计".as_ptr(),
         author: c"蓝波大人".as_ptr(),
         scope: SCOPE_CLIENT_ONLY,
@@ -3115,7 +3115,7 @@ pub extern "C" fn erdtree_tower_plugin_init(api: *const TowerPluginApiV1) -> i32
 
     (api_ref.log_message)(
         handle,
-        c"loaded v2.1.0 (vanilla/gilded/classic themes + translucent 336px + feathered circular portraits + clickable gear/F11 + default poise bar + letterbox W2S)"
+        c"loaded v2.2.0 (smooth high-res status bar interpolation + v152 compat + vanilla/gilded/classic themes)"
             .as_ptr(),
     );
     TOWER_OK
